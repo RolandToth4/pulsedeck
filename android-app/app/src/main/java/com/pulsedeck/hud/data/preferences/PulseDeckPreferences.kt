@@ -68,7 +68,7 @@ class PulseDeckPreferences(context: Context) {
         set(value) = prefs.edit().putInt("oled_drift_interval_sec", value).apply()
 
     var oledDriftRadiusPx: Float
-        get() = prefs.getFloat("oled_drift_radius_px", 36f)
+        get() = prefs.getFloat("oled_drift_radius_px", 64f)
         set(value) = prefs.edit().putFloat("oled_drift_radius_px", value).apply()
 
     var targetRefreshRate120: Boolean

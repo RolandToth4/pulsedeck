@@ -2,6 +2,7 @@ package com.pulsedeck.hud.ui.gateway
 
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -10,22 +11,27 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -48,12 +54,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import com.pulsedeck.hud.data.model.HostProfile
 import com.pulsedeck.hud.data.preferences.PulseDeckPreferences
 import com.pulsedeck.hud.ui.theme.PulseSurface
@@ -61,7 +81,9 @@ import com.pulsedeck.hud.ui.theme.PulseSurfaceLight
 import com.pulsedeck.hud.ui.theme.TextActiveDim
 import com.pulsedeck.hud.ui.theme.TextActiveHigh
 import com.pulsedeck.hud.util.AppUpdater
+import com.pulsedeck.hud.util.WakeOnLan
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.util.UUID
 
 private data class EditableHostProfile(
@@ -69,10 +91,59 @@ private data class EditableHostProfile(
     val name: String,
     val ip: String,
     val portText: String,
-    val mac: String
+    val macOctets: List<String>
 )
 
 private const val GITHUB_REPO_URL = "https://github.com/RolandToth4/pulsedeck"
+
+private fun macToOctets(mac: String): List<String> {
+    val hex = WakeOnLan.normalizeMac(mac)
+    return List(6) { idx ->
+        val start = idx * 2
+        if (start + 2 <= hex.length) hex.substring(start, start + 2)
+        else if (start < hex.length) hex.substring(start)
+        else ""
+    }
+}
+
+private fun octetsToMac(octets: List<String>): String {
+    val hex = octets.joinToString("") { it.trim() }.uppercase()
+    return if (hex.length == 12) WakeOnLan.formatMac(hex) else octets.joinToString(":") { it.trim().uppercase() }
+}
+
+private fun parsePairingPayload(raw: String): EditableHostProfile? {
+    val trimmed = raw.trim()
+    if (trimmed.startsWith("pulsedeck://", ignoreCase = true)) {
+        val uri = Uri.parse(trimmed)
+        val ip = uri.getQueryParameter("ip")?.trim().orEmpty()
+        if (ip.isBlank()) return null
+        val name = uri.getQueryParameter("n")?.trim().orEmpty().ifBlank { "My PC" }
+        val port = uri.getQueryParameter("p")?.toIntOrNull()?.toString() ?: "4242"
+        val mac = uri.getQueryParameter("mac")?.trim().orEmpty()
+        return EditableHostProfile(
+            id = UUID.randomUUID().toString(),
+            name = name,
+            ip = ip,
+            portText = port,
+            macOctets = macToOctets(mac)
+        )
+    }
+    return runCatching {
+        val obj = JSONObject(trimmed)
+        val ip = obj.optString("ip", "").trim()
+        if (ip.isBlank()) return@runCatching null
+        val name = obj.optString("n", obj.optString("name", "My PC")).trim().ifBlank { "My PC" }
+        val port = obj.optInt("p", obj.optInt("port", 4242)).toString()
+        val mac = obj.optString("mac", "").trim()
+        EditableHostProfile(
+            id = UUID.randomUUID().toString(),
+            name = name,
+            ip = ip,
+            portText = port,
+            macOctets = macToOctets(mac)
+        )
+    }.getOrNull()
+}
 
 @Composable
 fun GatewayScreen(
@@ -98,12 +169,13 @@ fun GatewayScreen(
                     name = it.name,
                     ip = it.ip,
                     portText = it.port.toString(),
-                    mac = it.mac
+                    macOctets = macToOctets(it.mac)
                 )
             }
         )
     }
 
+    var scanStatus by remember { mutableStateOf<String?>(null) }
     val telemetryRate by remember { mutableIntStateOf(prefs.telemetryRateHz) }
 
     val context = LocalContext.current
@@ -127,14 +199,45 @@ fun GatewayScreen(
         }
     }
 
+    val qrLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val raw = result.contents ?: return@rememberLauncherForActivityResult
+        val parsed = parsePairingPayload(raw)
+        if (parsed == null) {
+            scanStatus = "Invalid PulseDeck QR code."
+            return@rememberLauncherForActivityResult
+        }
+
+        val isDefaultPlaceholder = hostList.size == 1 &&
+            hostList[0].ip == "192.168.1.100" &&
+            octetsToMac(hostList[0].macOctets).replace(":", "").isBlank()
+
+        val parsedMacHex = WakeOnLan.normalizeMac(octetsToMac(parsed.macOctets))
+        val existingIdx = hostList.indexOfFirst {
+            it.ip.equals(parsed.ip, ignoreCase = true) ||
+                (parsedMacHex.length == 12 && WakeOnLan.normalizeMac(octetsToMac(it.macOctets)) == parsedMacHex)
+        }
+
+        hostList = when {
+            isDefaultPlaceholder -> listOf(parsed.copy(id = hostList[0].id))
+            existingIdx >= 0 -> hostList.mapIndexed { idx, h ->
+                if (idx == existingIdx) parsed.copy(id = h.id) else h
+            }
+            else -> hostList + parsed
+        }
+        scanStatus = "Paired ${parsed.name} (${parsed.ip})."
+    }
+
     val presetSwatches = listOf("#DA3E00", "#ED1C24", "#00E5FF", "#FF9100", "#E040FB", "#00E676")
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .displayCutoutPadding()
+            .statusBarsPadding()
+            .navigationBarsPadding()
             .imePadding()
-            .padding(horizontal = 18.dp, vertical = 16.dp)
+            .padding(horizontal = 18.dp, vertical = 20.dp)
             .verticalScroll(rememberScrollState()),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -144,7 +247,7 @@ fun GatewayScreen(
             color = TextActiveHigh,
             fontSize = 22.sp,
             fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(top = 6.dp)
+            modifier = Modifier.padding(top = 4.dp)
         )
 
         // SECTION 1: APPEARANCE
@@ -428,47 +531,88 @@ fun GatewayScreen(
                             modifier = Modifier.fillMaxWidth()
                         )
 
-                        OutlinedTextField(
-                            value = host.mac,
-                            onValueChange = { newMac ->
+                        Text(
+                            text = "MAC Address (WOL)",
+                            color = TextActiveDim,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(top = 2.dp)
+                        )
+                        MacAddressOctetInput(
+                            octets = host.macOctets,
+                            accentColor = currentAccentColor,
+                            onOctetsChange = { updatedOctets ->
                                 hostList = hostList.map {
-                                    if (it.id == host.id) it.copy(mac = newMac) else it
+                                    if (it.id == host.id) it.copy(macOctets = updatedOctets) else it
                                 }
-                            },
-                            label = { Text("MAC Address (WOL)") },
-                            placeholder = { Text("AA:BB:CC:DD:EE:FF", color = TextActiveDim) },
-                            singleLine = true,
-                            colors = minimalistTextFieldColors(currentAccentColor),
-                            modifier = Modifier.fillMaxWidth()
+                            }
                         )
                     }
                 }
 
-                Button(
-                    onClick = {
-                        val nextIdx = hostList.size + 1
-                        hostList = hostList + EditableHostProfile(
-                            id = UUID.randomUUID().toString(),
-                            name = "PC $nextIdx",
-                            ip = "192.168.1.100",
-                            portText = "4242",
-                            mac = ""
-                        )
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = PulseSurfaceLight,
-                        contentColor = TextActiveHigh
-                    ),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Add,
-                        contentDescription = "Add PC",
-                        modifier = Modifier.size(18.dp)
+                if (scanStatus != null) {
+                    Text(
+                        text = scanStatus.orEmpty(),
+                        color = currentAccentColor,
+                        fontSize = 12.sp
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(text = "Add PC", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            val nextIdx = hostList.size + 1
+                            hostList = hostList + EditableHostProfile(
+                                id = UUID.randomUUID().toString(),
+                                name = "PC $nextIdx",
+                                ip = "192.168.1.100",
+                                portText = "4242",
+                                macOctets = List(6) { "" }
+                            )
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = PulseSurfaceLight,
+                            contentColor = TextActiveHigh
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Add,
+                            contentDescription = "Add PC",
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(text = "Add PC", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+
+                    Button(
+                        onClick = {
+                            val opts = ScanOptions().apply {
+                                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                setPrompt("Scan PulseDeck Pairing QR")
+                                setBeepEnabled(false)
+                                setOrientationLocked(false)
+                            }
+                            qrLauncher.launch(opts)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = PulseSurfaceLight,
+                            contentColor = TextActiveHigh
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.QrCodeScanner,
+                            contentDescription = "Scan QR",
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(text = "Scan QR", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         }
@@ -488,7 +632,7 @@ fun GatewayScreen(
                         fontWeight = FontWeight.Medium
                     )
                     Text(
-                        text = updateStatus ?: "In-place signed APK update",
+                        text = updateStatus ?: "Opens latest release APK in browser",
                         color = TextActiveDim,
                         fontSize = 11.sp
                     )
@@ -517,7 +661,7 @@ fun GatewayScreen(
                     shape = RoundedCornerShape(14.dp)
                 ) {
                     Text(
-                        text = if (isUpdating) "Updating..." else "Update App",
+                        text = if (isUpdating) "Checking..." else "Update App",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -570,7 +714,7 @@ fun GatewayScreen(
                         name = h.name.trim().ifBlank { "PC ${idx + 1}" },
                         ip = h.ip.trim().ifBlank { "192.168.1.100" },
                         port = h.portText.trim().toIntOrNull() ?: 4242,
-                        mac = h.mac.trim()
+                        mac = octetsToMac(h.macOctets)
                     )
                 }
                 prefs.hostProfiles = finalizedHosts
@@ -602,6 +746,93 @@ fun GatewayScreen(
         }
 
         Spacer(modifier = Modifier.height(16.dp))
+    }
+}
+
+@Composable
+private fun MacAddressOctetInput(
+    octets: List<String>,
+    accentColor: Color,
+    onOctetsChange: (List<String>) -> Unit
+) {
+    val focusRequesters = remember { List(6) { FocusRequester() } }
+    val normalized = List(6) { idx -> octets.getOrElse(idx) { "" } }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        for (i in 0 until 6) {
+            val value = normalized[i]
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(42.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(PulseSurfaceLight)
+                    .border(
+                        width = 1.dp,
+                        color = if (value.length == 2) accentColor.copy(alpha = 0.5f) else Color(0x22FFFFFF),
+                        shape = RoundedCornerShape(8.dp)
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                BasicTextField(
+                    value = value,
+                    onValueChange = { rawInput ->
+                        val hexOnly = rawInput.uppercase().filter { it in '0'..'9' || it in 'A'..'F' }
+                        if (hexOnly.length > 2) {
+                            // Full MAC pasted into any box: split across all 6 boxes
+                            val filled = macToOctets(hexOnly)
+                            onOctetsChange(filled)
+                            val lastFilled = filled.indexOfLast { it.isNotEmpty() }.coerceIn(0, 5)
+                            focusRequesters[lastFilled].requestFocus()
+                        } else {
+                            val next = normalized.toMutableList()
+                            next[i] = hexOnly
+                            onOctetsChange(next)
+                            if (hexOnly.length == 2 && i < 5) {
+                                focusRequesters[i + 1].requestFocus()
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    cursorBrush = SolidColor(accentColor),
+                    textStyle = TextStyle(
+                        color = TextActiveHigh,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
+                        textAlign = TextAlign.Center
+                    ),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Ascii,
+                        capitalization = KeyboardCapitalization.Characters
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequesters[i])
+                        .onPreviewKeyEvent { ev ->
+                            if (ev.type == KeyEventType.KeyDown && ev.key == Key.Backspace && value.isEmpty() && i > 0) {
+                                focusRequesters[i - 1].requestFocus()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                )
+            }
+            if (i < 5) {
+                Text(
+                    text = ":",
+                    color = TextActiveDim,
+                    fontSize = 13.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
     }
 }
 

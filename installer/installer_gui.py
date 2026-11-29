@@ -1,11 +1,9 @@
 """
-PulseDeck Cross-Platform GUI Installer
-Installs the PulseDeck Companion agent, configures autostart & firewall,
-displays connection info (IP, Port, MAC), and sets up the Discord bridge
-(Pre-built Vencord, Fresh Vencord build from source, or BetterDiscord).
+PulseDeck Cross-Platform GUI Installer & Uninstaller
+Installs/uninstalls the PulseDeck Companion daemon, configures autostart & firewall,
+displays connection info + pairing QR code, and configures Discord (Vencord / BetterDiscord).
 """
 
-import glob
 import json
 import os
 import shutil
@@ -14,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
@@ -77,6 +76,15 @@ def get_install_dir() -> Path:
     return Path.home() / ".local" / "share" / "pulsedeck"
 
 
+def build_pair_uri(hostname: str, lan_ip: str, port: int, mac: str) -> str:
+    return "pulsedeck://pair?" + urllib.parse.urlencode({
+        "n": hostname,
+        "ip": lan_ip,
+        "p": str(port),
+        "mac": mac,
+    })
+
+
 def _run_cmd_stream(cmd: List[str], cwd: Optional[Path], log: Callable[[str], None]) -> int:
     creation_flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     proc = subprocess.Popen(
@@ -97,12 +105,40 @@ def _run_cmd_stream(cmd: List[str], cwd: Optional[Path], log: Callable[[str], No
     return proc.wait()
 
 
+def _register_windows_uninstaller(install_dir: Path, companion_exe: Path, log: Callable[[str], None]):
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return
+    try:
+        import winreg
+        uninstaller_exe = install_dir / "PulseDeck-Uninstaller.exe"
+        src_exe = Path(sys.executable).resolve()
+        if src_exe != uninstaller_exe.resolve():
+            shutil.copy2(src_exe, uninstaller_exe)
+
+        reg_path = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PulseDeck"
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, reg_path) as key:
+            winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, "PulseDeck")
+            winreg.SetValueEx(key, "UninstallString", 0, winreg.REG_SZ, f'"{uninstaller_exe}" --uninstall')
+            winreg.SetValueEx(key, "DisplayIcon", 0, winreg.REG_SZ, str(companion_exe))
+            winreg.SetValueEx(key, "Publisher", 0, winreg.REG_SZ, "PulseDeck")
+            winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, str(install_dir))
+        log("Registered PulseDeck in Windows Installed Apps.")
+    except Exception as exc:
+        log(f"Note: Could not register uninstaller ({exc}).")
+
+
 def install_companion(add_firewall: bool, add_autostart: bool, log: Callable[[str], None]) -> Path:
     install_dir = get_install_dir()
     install_dir.mkdir(parents=True, exist_ok=True)
-    log(f"Installing PulseDeck Companion to: {install_dir}")
+    log(f"Install dir: {install_dir}")
 
     if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/IM", "PulseDeck-Companion.exe"],
+            capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+
         bundled_exe = resource_path("PulseDeck-Companion.exe")
         if not bundled_exe.exists():
             bundled_exe = Path(__file__).resolve().parent / "PulseDeck-Companion.exe"
@@ -110,7 +146,7 @@ def install_companion(add_firewall: bool, add_autostart: bool, log: Callable[[st
         target_exe = install_dir / "PulseDeck-Companion.exe"
         if bundled_exe.exists():
             shutil.copy2(bundled_exe, target_exe)
-            log("Copied PulseDeck-Companion.exe.")
+            log("Installed PulseDeck-Companion.exe.")
             launch_target = str(target_exe)
             launch_args = ""
         else:
@@ -120,9 +156,11 @@ def install_companion(add_firewall: bool, add_autostart: bool, log: Callable[[st
             for py_file in comp_src.glob("*.py"):
                 shutil.copy2(py_file, comp_dst / py_file.name)
             shutil.copy2(comp_src / "requirements.txt", comp_dst / "requirements.txt")
-            log("Copied companion Python modules.")
+            log("Copied companion modules.")
             launch_target = sys.executable
             launch_args = f'"{comp_dst / "tray_app.py"}"'
+
+        _register_windows_uninstaller(install_dir, target_exe, log)
 
         if add_autostart:
             startup_dir = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
@@ -143,9 +181,9 @@ def install_companion(add_firewall: bool, add_autostart: bool, log: Callable[[st
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
                 if res.returncode == 0:
-                    log("Created Windows Startup shortcut.")
+                    log("Autostart enabled.")
                 else:
-                    log("Warning: Could not create Startup shortcut automatically.")
+                    log("Warning: Startup shortcut failed.")
 
         if add_firewall:
             res = subprocess.run(
@@ -159,25 +197,32 @@ def install_companion(add_firewall: bool, add_autostart: bool, log: Callable[[st
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
             if res.returncode == 0:
-                log("Added Windows Firewall rule for TCP port 4242.")
+                log("Firewall rule added (TCP 4242).")
             else:
-                log("Note: Firewall rule skipped (run installer as Administrator if needed).")
+                log("Firewall rule skipped (run as Administrator if needed).")
     else:
         comp_src = resource_path("companion")
         for py_file in comp_src.glob("*.py"):
             shutil.copy2(py_file, install_dir / py_file.name)
         shutil.copy2(comp_src / "requirements.txt", install_dir / "requirements.txt")
-        log("Copied companion Python modules.")
+        assets_src = resource_path("assets")
+        if assets_src.exists():
+            assets_dst = install_dir / "assets"
+            assets_dst.mkdir(parents=True, exist_ok=True)
+            for asset in assets_src.iterdir():
+                if asset.is_file():
+                    shutil.copy2(asset, assets_dst / asset.name)
+        log("Copied companion modules.")
 
         venv_dir = install_dir / "venv"
         if not venv_dir.exists():
-            log("Creating Python virtual environment...")
+            log("Creating Python venv...")
             _run_cmd_stream([sys.executable, "-m", "venv", str(venv_dir)], install_dir, log)
 
         pip_bin = venv_dir / "bin" / "pip"
-        log("Installing companion Python dependencies...")
+        log("Installing dependencies...")
         _run_cmd_stream([str(pip_bin), "install", "--upgrade", "pip"], install_dir, log)
-        _run_cmd_stream([str(pip_bin), "install", "websockets", "psutil", "Pillow", "pystray"], install_dir, log)
+        _run_cmd_stream([str(pip_bin), "install", "websockets", "psutil", "Pillow", "pystray", "qrcode"], install_dir, log)
 
         if add_autostart:
             svc_dir = Path.home() / ".config" / "systemd" / "user"
@@ -187,7 +232,7 @@ def install_companion(add_firewall: bool, add_autostart: bool, log: Callable[[st
                 shutil.copy2(svc_src, svc_dir / "pulsedeck-companion.service")
                 _run_cmd_stream(["systemctl", "--user", "daemon-reload"], None, log)
                 _run_cmd_stream(["systemctl", "--user", "enable", "--now", "pulsedeck-companion.service"], None, log)
-                log("Enabled systemd user service: pulsedeck-companion.service")
+                log("Enabled systemd service.")
 
     return install_dir
 
@@ -217,7 +262,7 @@ def _find_discord_resource_dirs() -> List[Path]:
     return found
 
 
-def _configure_vesktop(dist_dir: Path, log: Callable[[str], None]) -> bool:
+def _configure_vesktop(dist_dir: Optional[Path], log: Callable[[str], None], only_remove_pulsedeck: bool = False) -> bool:
     if sys.platform == "win32":
         cfg_dir = Path(os.environ.get("APPDATA", "")) / "vesktop"
     else:
@@ -233,9 +278,20 @@ def _configure_vesktop(dist_dir: Path, log: Callable[[str], None]) -> bool:
             data = json.loads(settings_path.read_text(encoding="utf-8"))
         except Exception:
             data = {}
+
+    if dist_dir is None:
+        cur = str(data.get("vencordDir", ""))
+        if not only_remove_pulsedeck or "PulseDeck" in cur or "pulsedeck" in cur.lower():
+            if "vencordDir" in data:
+                data.pop("vencordDir", None)
+                settings_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                log("Removed PulseDeck vencordDir from Vesktop.")
+                return True
+        return False
+
     data["vencordDir"] = str(dist_dir)
     settings_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    log(f"Configured Vesktop vencordDir -> {dist_dir}")
+    log(f"Configured Vesktop -> {dist_dir}")
     return True
 
 
@@ -249,11 +305,13 @@ def _patch_discord_with_dist(dist_dir: Path, log: Callable[[str], None]):
     for res_dir in _find_discord_resource_dirs():
         app_dir = res_dir / "app"
         app_asar = res_dir / "app.asar"
-        orig_asar = res_dir / "_app.asar"
+        legacy_asar = res_dir / "_app.asar"
         try:
-            if app_asar.exists() and not orig_asar.exists():
-                app_asar.rename(orig_asar)
-                log(f"Renamed app.asar -> _app.asar in {res_dir}")
+            # Repair legacy _app.asar if a previous build renamed app.asar
+            if legacy_asar.exists() and not app_asar.exists():
+                legacy_asar.rename(app_asar)
+                log(f"Restored _app.asar -> app.asar in {res_dir}")
+
             app_dir.mkdir(parents=True, exist_ok=True)
             (app_dir / "package.json").write_text(
                 json.dumps({"name": "discord", "main": "index.js"}, indent=2),
@@ -264,18 +322,17 @@ def _patch_discord_with_dist(dist_dir: Path, log: Callable[[str], None]):
                 f'require("{patcher_posix}");\n',
                 encoding="utf-8",
             )
-            log(f"Patched Discord client at: {res_dir}")
+            log(f"Patched Discord: {res_dir}")
             patched_any = True
         except PermissionError:
-            log(f"Skipped {res_dir} (permission denied — quit Discord first or run as admin).")
+            log(f"Skipped {res_dir} (permission denied — quit Discord or run as admin).")
         except OSError as exc:
-            log(f"Skipped {res_dir} ({exc} — quit Discord completely and try again).")
+            log(f"Skipped {res_dir} ({exc} — quit Discord completely and retry).")
 
     if not patched_any:
-        log("No local Discord or Vesktop installation found to auto-patch.")
-        log(f"Vencord dist bundle saved at: {dist_dir}")
+        log(f"No Discord/Vesktop install found. Bundle saved at: {dist_dir}")
     else:
-        log("Restart Discord/Vesktop and enable 'PulseDeckBridge' in Vencord Plugins.")
+        log("Restart Discord and enable 'PulseDeckBridge' in Vencord Plugins.")
 
 
 def install_discord_prebuilt(install_dir: Path, log: Callable[[str], None]):
@@ -286,16 +343,15 @@ def install_discord_prebuilt(install_dir: Path, log: Callable[[str], None]):
 
     with tempfile.TemporaryDirectory(prefix="pulsedeck-prebuilt-") as tmp:
         zip_path = Path(tmp) / "vencord-pulsedeck-dist.zip"
-        log("Downloading pre-built Vencord bundle from GitHub Releases...")
+        log("Downloading Vencord bundle...")
         req = urllib.request.Request(PREBUILT_VENCORD_URL, headers={"User-Agent": "PulseDeck-Installer"})
         with urllib.request.urlopen(req, timeout=60) as resp, open(zip_path, "wb") as out:
             shutil.copyfileobj(resp, out)
 
-        log("Extracting Vencord bundle...")
+        log("Extracting bundle...")
         with zipfile.ZipFile(zip_path, "r") as zf:
             zf.extractall(dist_dir)
 
-        # Normalize if zip contained a nested dist/ folder
         nested_dist = dist_dir / "dist"
         if nested_dist.is_dir() and not (dist_dir / "patcher.js").exists():
             for item in nested_dist.iterdir():
@@ -308,7 +364,7 @@ def install_discord_prebuilt(install_dir: Path, log: Callable[[str], None]):
 def install_discord_from_source(install_dir: Path, log: Callable[[str], None]):
     for tool in ("git", "node", "pnpm"):
         if shutil.which(tool) is None:
-            raise RuntimeError(f"Missing required tool '{tool}' on PATH for source build.")
+            raise RuntimeError(f"Missing '{tool}' on PATH.")
 
     plugin_src = resource_path("discord-plugins/vencord/pulseDeckBridge/index.tsx")
     if not plugin_src.exists():
@@ -319,32 +375,32 @@ def install_discord_from_source(install_dir: Path, log: Callable[[str], None]):
     with tempfile.TemporaryDirectory(prefix="pulsedeck-vencord-") as tmp:
         tmp_path = Path(tmp)
         vencord_dir = tmp_path / "Vencord"
-        log("Cloning latest Vencord into temporary directory...")
+        log("Cloning Vencord into temp folder...")
         if _run_cmd_stream(["git", "clone", "--depth", "1", VENCORD_REPO_URL, str(vencord_dir)], tmp_path, log) != 0:
             raise RuntimeError("git clone Vencord failed.")
 
         plugin_dst_dir = vencord_dir / "src" / "userplugins" / "pulseDeckBridge"
         plugin_dst_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(plugin_src, plugin_dst_dir / "index.tsx")
-        log("Injected PulseDeckBridge userplugin.")
+        log("Injected PulseDeckBridge plugin.")
 
         pnpm_exe = shutil.which("pnpm") or "pnpm"
-        log("Installing Vencord dependencies (pnpm install)...")
+        log("Running pnpm install...")
         if _run_cmd_stream([pnpm_exe, "install"], vencord_dir, log) != 0:
             raise RuntimeError("pnpm install failed.")
 
-        log("Building Vencord (pnpm build)...")
+        log("Running pnpm build...")
         if _run_cmd_stream([pnpm_exe, "build"], vencord_dir, log) != 0:
             raise RuntimeError("pnpm build failed.")
 
         built_dist = vencord_dir / "dist"
         if not built_dist.exists():
-            raise RuntimeError("Build finished but dist/ folder was not found.")
+            raise RuntimeError("dist/ folder missing after build.")
 
         if dist_dir.exists():
             shutil.rmtree(dist_dir, ignore_errors=True)
         shutil.copytree(built_dist, dist_dir)
-        log(f"Installed fresh Vencord dist to {dist_dir} (cleaning up temporary build folder...)")
+        log("Installed Vencord build & cleaned up temp folder.")
 
     _patch_discord_with_dist(dist_dir, log)
 
@@ -363,8 +419,98 @@ def install_betterdiscord_plugin(log: Callable[[str], None]):
     plugins_dir.mkdir(parents=True, exist_ok=True)
     target = plugins_dir / "PulseDeckBridge.plugin.js"
     shutil.copy2(plugin_src, target)
-    log(f"Installed BetterDiscord plugin to: {target}")
-    log("Enable 'PulseDeckBridge' in Discord Settings → BetterDiscord → Plugins.")
+    log(f"Installed BetterDiscord plugin: {target}")
+
+
+def uninstall_pulsedeck(log: Callable[[str], None]):
+    install_dir = get_install_dir()
+    log("=== Uninstalling PulseDeck ===")
+
+    # 1. Stop companion
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/IM", "PulseDeck-Companion.exe"],
+            capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        log("Stopped companion process.")
+    else:
+        subprocess.run(["systemctl", "--user", "disable", "--now", "pulsedeck-companion.service"], capture_output=True)
+        svc_file = Path.home() / ".config" / "systemd" / "user" / "pulsedeck-companion.service"
+        if svc_file.exists():
+            svc_file.unlink()
+            subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+            log("Removed systemd service.")
+
+    # 2. Unpatch Discord / Vesktop / BetterDiscord (PulseDeck entries only)
+    for res_dir in _find_discord_resource_dirs():
+        app_dir = res_dir / "app"
+        idx_file = app_dir / "index.js"
+        legacy_asar = res_dir / "_app.asar"
+        app_asar = res_dir / "app.asar"
+        try:
+            if legacy_asar.exists() and not app_asar.exists():
+                legacy_asar.rename(app_asar)
+                log(f"Restored app.asar in {res_dir}")
+            if idx_file.exists():
+                content = idx_file.read_text(encoding="utf-8", errors="ignore")
+                if "PulseDeck" in content or "pulsedeck" in content.lower():
+                    shutil.rmtree(app_dir, ignore_errors=True)
+                    log(f"Unpatched Discord: {res_dir}")
+        except Exception as exc:
+            log(f"Skipped Discord unpatch at {res_dir}: {exc}")
+
+    _configure_vesktop(None, log, only_remove_pulsedeck=True)
+
+    bd_base = Path(os.environ.get("APPDATA", "")) / "BetterDiscord" if sys.platform == "win32" else Path.home() / ".config" / "BetterDiscord"
+    bd_plugin = bd_base / "plugins" / "PulseDeckBridge.plugin.js"
+    if bd_plugin.exists():
+        bd_plugin.unlink()
+        log("Removed BetterDiscord plugin.")
+
+    # 3. Remove autostart, firewall, registry
+    if sys.platform == "win32":
+        lnk = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "PulseDeck Companion.lnk"
+        if lnk.exists():
+            lnk.unlink()
+            log("Removed Startup shortcut.")
+
+        subprocess.run(
+            ["netsh", "advfirewall", "firewall", "delete", "rule", "name=PulseDeck Companion (4242)"],
+            capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        log("Removed firewall rule (if present).")
+
+        try:
+            import winreg
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PulseDeck")
+            log("Removed Installed Apps registry entry.")
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+
+    # 4. Remove install folder (schedule delayed self-delete if running from inside install_dir)
+    if install_dir.exists():
+        running_from_install_dir = False
+        try:
+            exe_parent = Path(sys.executable).resolve().parent
+            running_from_install_dir = (exe_parent == install_dir.resolve())
+        except Exception:
+            pass
+
+        if sys.platform == "win32" and running_from_install_dir:
+            subprocess.Popen(
+                ["cmd", "/c", f'ping -n 3 127.0.0.1 >nul & rmdir /s /q "{install_dir}"'],
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            log(f"Scheduled removal of {install_dir}.")
+        else:
+            shutil.rmtree(install_dir, ignore_errors=True)
+            log(f"Removed {install_dir}.")
+
+    log("=== Uninstall Complete ===")
 
 
 def launch_installed_companion(install_dir: Path, log: Callable[[str], None]):
@@ -372,12 +518,12 @@ def launch_installed_companion(install_dir: Path, log: Callable[[str], None]):
         exe_path = install_dir / "PulseDeck-Companion.exe"
         if exe_path.exists():
             subprocess.Popen([str(exe_path)], cwd=str(install_dir), creationflags=subprocess.CREATE_NO_WINDOW)
-            log("Launched PulseDeck-Companion.exe in system tray.")
+            log("Companion launched in system tray.")
             return
         tray_py = install_dir / "companion" / "tray_app.py"
         if tray_py.exists():
             subprocess.Popen([sys.executable, str(tray_py)], cwd=str(tray_py.parent))
-            log("Launched PulseDeck Companion.")
+            log("Companion launched.")
     else:
         res = subprocess.run(["systemctl", "--user", "restart", "pulsedeck-companion.service"], capture_output=True)
         if res.returncode == 0:
@@ -387,178 +533,260 @@ def launch_installed_companion(install_dir: Path, log: Callable[[str], None]):
             host_py = install_dir / "pulsedeck_host.py"
             if venv_py.exists() and host_py.exists():
                 subprocess.Popen([str(venv_py), str(host_py)], cwd=str(install_dir))
-                log("Started PulseDeck Companion in background.")
+                log("Companion started.")
 
 
-def run_gui():
+def run_gui(start_uninstall: bool = False):
     import tkinter as tk
-    from tkinter import scrolledtext
+    from tkinter import messagebox, scrolledtext
 
     root = tk.Tk()
-    root.title("PulseDeck Installer")
-    root.geometry("620x640")
-    root.configure(bg="#0A0A0A")
+    root.title("PulseDeck")
+    root.geometry("700x760")
+    root.minsize(660, 720)
+    root.configure(bg="#000000")
 
+    # Set Window Icon
+    ico_path = resource_path("assets/pulsedeck.ico")
+    png_path = resource_path("assets/pulsedeck.png")
+    if sys.platform == "win32" and ico_path.exists():
+        try:
+            root.iconbitmap(str(ico_path))
+        except Exception:
+            pass
+    elif png_path.exists():
+        try:
+            icon_img = tk.PhotoImage(file=str(png_path))
+            root.iconphoto(True, icon_img)
+        except Exception:
+            pass
+
+    hostname = socket.gethostname()
     lan_ip = detect_lan_ip()
     mac_addr = detect_mac(lan_ip)
+    pair_uri = build_pair_uri(hostname, lan_ip, DEFAULT_PORT, mac_addr)
 
-    title_lbl = tk.Label(
-        root,
-        text="PulseDeck Setup",
-        font=("Segoe UI", 18, "bold"),
-        fg="#FFFFFF",
-        bg="#0A0A0A",
-    )
-    title_lbl.pack(pady=(16, 4))
+    # Header with PulseDeck Logo
+    header = tk.Frame(root, bg="#000000")
+    header.pack(fill="x", padx=22, pady=(18, 10))
 
-    sub_lbl = tk.Label(
-        root,
-        text="Companion Telemetry Daemon & Discord Bridge Installer",
-        font=("Segoe UI", 10),
-        fg="#909296",
-        bg="#0A0A0A",
-    )
-    sub_lbl.pack(pady=(0, 12))
-
-    # Connection Info Card
-    info_frame = tk.Frame(root, bg="#141618", padx=14, pady=10)
-    info_frame.pack(fill="x", padx=20, pady=6)
+    if png_path.exists():
+        try:
+            from PIL import Image, ImageTk
+            logo_pil = Image.open(png_path).convert("RGBA").resize((36, 36), Image.Resampling.LANCZOS)
+            logo_photo = ImageTk.PhotoImage(logo_pil, master=root)
+            logo_lbl = tk.Label(header, image=logo_photo, bg="#000000")
+            logo_lbl.image = logo_photo
+            logo_lbl.pack(side="left", padx=(0, 10))
+        except Exception:
+            pass
 
     tk.Label(
-        info_frame,
-        text=f"PC Name: {socket.gethostname()}    |    IP: {lan_ip}:{DEFAULT_PORT}    |    MAC: {mac_addr}",
-        font=("Consolas", 9),
+        header,
+        text="PulseDeck",
+        font=("Segoe UI", 20, "bold"),
         fg="#FFFFFF",
-        bg="#141618",
+        bg="#000000",
     ).pack(side="left")
+
+    # Connection Card (Left: Info + Copy, Right: Pairing QR)
+    conn_card = tk.Frame(root, bg="#111214", padx=16, pady=12)
+    conn_card.pack(fill="x", padx=22, pady=6)
+
+    conn_left = tk.Frame(conn_card, bg="#111214")
+    conn_left.pack(side="left", fill="both", expand=True)
+
+    tk.Label(
+        conn_left,
+        text="PAIRING",
+        font=("Consolas", 9, "bold"),
+        fg="#909296",
+        bg="#111214",
+    ).pack(anchor="w", pady=(0, 6))
+
+    tk.Label(
+        conn_left,
+        text=f"Name:  {hostname}\nIP:    {lan_ip}:{DEFAULT_PORT}\nMAC:   {mac_addr}",
+        font=("Consolas", 10),
+        fg="#FFFFFF",
+        bg="#111214",
+        justify="left",
+    ).pack(anchor="w")
 
     def copy_info():
         root.clipboard_clear()
-        root.clipboard_append(f"Name: {socket.gethostname()}\nIP: {lan_ip}\nPort: {DEFAULT_PORT}\nMAC: {mac_addr}")
-        append_log("Copied connection details to clipboard.")
+        root.clipboard_append(f"Name: {hostname}\nIP: {lan_ip}\nPort: {DEFAULT_PORT}\nMAC: {mac_addr}")
+        append_log("Copied connection details.")
 
     tk.Button(
-        info_frame,
-        text="Copy",
+        conn_left,
+        text="Copy Details",
         command=copy_info,
         bg="#1E2024",
         fg="#FFFFFF",
+        activebackground="#2C2F34",
+        activeforeground="#FFFFFF",
         relief="flat",
-        padx=10,
-        pady=2,
-    ).pack(side="right")
+        font=("Segoe UI", 9),
+        padx=12,
+        pady=4,
+    ).pack(anchor="w", pady=(10, 0))
+
+    # Inline Pairing QR Code
+    try:
+        import qrcode
+        from PIL import ImageTk
+
+        qr = qrcode.QRCode(border=1, box_size=5)
+        qr.add_data(pair_uri)
+        qr.make(fit=True)
+        qr_pil = qr.make_image(fill_color="black", back_color="white").convert("RGB").resize((124, 124))
+        qr_photo = ImageTk.PhotoImage(qr_pil, master=root)
+        qr_lbl = tk.Label(conn_card, image=qr_photo, bg="#FFFFFF", bd=4, relief="flat")
+        qr_lbl.image = qr_photo
+        qr_lbl.pack(side="right", padx=(12, 0))
+    except Exception:
+        pass
 
     # Options Card
-    opts_frame = tk.Frame(root, bg="#141618", padx=14, pady=10)
-    opts_frame.pack(fill="x", padx=20, pady=6)
+    opts_card = tk.Frame(root, bg="#111214", padx=16, pady=10)
+    opts_card.pack(fill="x", padx=22, pady=6)
 
     autostart_var = tk.BooleanVar(value=True)
     firewall_var = tk.BooleanVar(value=(sys.platform == "win32"))
 
     tk.Checkbutton(
-        opts_frame,
-        text="Start PulseDeck Companion automatically at login",
+        opts_card,
+        text="Start at login",
         variable=autostart_var,
+        font=("Segoe UI", 10),
         fg="#FFFFFF",
-        bg="#141618",
+        bg="#111214",
         selectcolor="#1E2024",
-        activebackground="#141618",
+        activebackground="#111214",
         activeforeground="#FFFFFF",
     ).pack(anchor="w")
 
     if sys.platform == "win32":
         tk.Checkbutton(
-            opts_frame,
-            text="Allow port 4242 through Windows Firewall",
+            opts_card,
+            text="Allow firewall (4242)",
             variable=firewall_var,
+            font=("Segoe UI", 10),
             fg="#FFFFFF",
-            bg="#141618",
+            bg="#111214",
             selectcolor="#1E2024",
-            activebackground="#141618",
+            activebackground="#111214",
             activeforeground="#FFFFFF",
         ).pack(anchor="w")
 
-    # Discord Mode Card
-    disc_frame = tk.Frame(root, bg="#141618", padx=14, pady=10)
-    disc_frame.pack(fill="x", padx=20, pady=6)
+    # Discord Card
+    disc_card = tk.Frame(root, bg="#111214", padx=16, pady=10)
+    disc_card.pack(fill="x", padx=22, pady=6)
 
     tk.Label(
-        disc_frame,
-        text="Discord Integration",
-        font=("Segoe UI", 10, "bold"),
-        fg="#FFFFFF",
-        bg="#141618",
+        disc_card,
+        text="DISCORD",
+        font=("Consolas", 9, "bold"),
+        fg="#909296",
+        bg="#111214",
     ).pack(anchor="w", pady=(0, 4))
 
     discord_mode = tk.StringVar(value="prebuilt")
     modes = [
-        ("prebuilt", "Pre-built Vencord (Fast, Recommended — no Node/Git needed)"),
-        ("source", "Build Fresh Vencord from Source (clones & builds in temp dir)"),
-        ("betterdiscord", "BetterDiscord Single-File Plugin (PulseDeckBridge.plugin.js)"),
-        ("skip", "Skip Discord Integration"),
+        ("prebuilt", "Vencord (Pre-built)"),
+        ("source", "Vencord (Build from source)"),
+        ("betterdiscord", "BetterDiscord"),
+        ("skip", "Skip"),
     ]
     for val, label in modes:
         tk.Radiobutton(
-            disc_frame,
+            disc_card,
             text=label,
             variable=discord_mode,
             value=val,
+            font=("Segoe UI", 10),
             fg="#FFFFFF",
-            bg="#141618",
+            bg="#111214",
             selectcolor="#1E2024",
-            activebackground="#141618",
+            activebackground="#111214",
             activeforeground="#FFFFFF",
         ).pack(anchor="w")
 
-    # Log box
-    log_box = scrolledtext.ScrolledText(
-        root,
-        height=13,
-        bg="#050505",
-        fg="#CCCCCC",
-        font=("Consolas", 9),
-        relief="flat",
-        padx=8,
-        pady=8,
-    )
-    log_box.pack(fill="both", expand=True, padx=20, pady=8)
-
-    def append_log(msg: str):
-        root.after(0, lambda: (log_box.insert("end", msg + "\n"), log_box.see("end")))
-
-    # Buttons
-    btn_frame = tk.Frame(root, bg="#0A0A0A")
-    btn_frame.pack(fill="x", padx=20, pady=(4, 16))
+    # Pack bottom button bar BEFORE expanding log box so buttons never get clipped
+    btn_frame = tk.Frame(root, bg="#000000")
+    btn_frame.pack(side="bottom", fill="x", padx=22, pady=(8, 18))
 
     install_btn = tk.Button(
         btn_frame,
-        text="Install PulseDeck",
+        text="Install",
         font=("Segoe UI", 10, "bold"),
         bg="#DA3E00",
         fg="#FFFFFF",
+        activebackground="#B83400",
+        activeforeground="#FFFFFF",
         relief="flat",
-        padx=18,
+        padx=22,
         pady=8,
     )
     install_btn.pack(side="left")
 
     launch_btn = tk.Button(
         btn_frame,
-        text="Launch Companion",
+        text="Launch",
         font=("Segoe UI", 10),
         bg="#1E2024",
         fg="#FFFFFF",
+        activebackground="#2C2F34",
+        activeforeground="#FFFFFF",
         relief="flat",
-        padx=14,
+        padx=16,
         pady=8,
         state="disabled",
     )
-    launch_btn.pack(side="right")
+    launch_btn.pack(side="left", padx=(10, 0))
+
+    uninstall_btn = tk.Button(
+        btn_frame,
+        text="Uninstall",
+        font=("Segoe UI", 10),
+        bg="#1E2024",
+        fg="#CCCCCC",
+        activebackground="#2C2F34",
+        activeforeground="#FFFFFF",
+        relief="flat",
+        padx=16,
+        pady=8,
+    )
+    uninstall_btn.pack(side="right")
+
+    # Log box fills remaining space cleanly
+    log_box = scrolledtext.ScrolledText(
+        root,
+        height=10,
+        bg="#070708",
+        fg="#CCCCCC",
+        font=("Consolas", 9),
+        relief="flat",
+        padx=10,
+        pady=8,
+    )
+    log_box.pack(fill="both", expand=True, padx=22, pady=(6, 4))
+
+    def append_log(msg: str):
+        root.after(0, lambda: (log_box.insert("end", msg + "\n"), log_box.see("end")))
 
     installed_dir_holder: List[Path] = []
 
+    def set_busy(busy: bool):
+        state = "disabled" if busy else "normal"
+        root.after(0, lambda: (
+            install_btn.config(state=state),
+            uninstall_btn.config(state=state),
+        ))
+
     def do_install():
-        install_btn.config(state="disabled")
+        set_busy(True)
         launch_btn.config(state="disabled")
 
         def worker():
@@ -575,15 +803,14 @@ def run_gui():
                 elif mode == "betterdiscord":
                     install_betterdiscord_plugin(append_log)
                 else:
-                    append_log("Skipped Discord integration.")
+                    append_log("Skipped Discord.")
 
-                append_log("\n=== Installation Complete! ===")
-                append_log(f"Enter IP {lan_ip}, Port {DEFAULT_PORT}, MAC {mac_addr} in the PulseDeck Android app.")
+                append_log("\n=== Done! Scan the QR code above in PulseDeck Settings. ===")
                 root.after(0, lambda: launch_btn.config(state="normal"))
             except Exception as exc:
                 append_log(f"\n[ERROR] {exc}")
             finally:
-                root.after(0, lambda: install_btn.config(state="normal"))
+                set_busy(False)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -591,21 +818,45 @@ def run_gui():
         if installed_dir_holder:
             launch_installed_companion(installed_dir_holder[0], append_log)
 
+    def do_uninstall():
+        if not messagebox.askyesno("Uninstall PulseDeck", "Remove PulseDeck Companion, autostart, firewall rule, and Discord patch?"):
+            return
+        set_busy(True)
+        launch_btn.config(state="disabled")
+
+        def worker():
+            try:
+                uninstall_pulsedeck(append_log)
+            except Exception as exc:
+                append_log(f"\n[ERROR] {exc}")
+            finally:
+                set_busy(False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     install_btn.config(command=do_install)
     launch_btn.config(command=do_launch)
+    uninstall_btn.config(command=do_uninstall)
+
+    if start_uninstall:
+        root.after(150, do_uninstall)
 
     root.mainloop()
 
 
-def run_cli():
+def run_cli(start_uninstall: bool = False):
+    if start_uninstall:
+        uninstall_pulsedeck(print)
+        return
+
     lan_ip = detect_lan_ip()
     mac = detect_mac(lan_ip)
-    print(f"PulseDeck CLI Installer | IP: {lan_ip}:{DEFAULT_PORT} | MAC: {mac}")
+    print(f"PulseDeck CLI | IP: {lan_ip}:{DEFAULT_PORT} | MAC: {mac}")
     inst_dir = install_companion(add_firewall=False, add_autostart=True, log=print)
-    print("\nChoose Discord setup:")
-    print("  1) Pre-built Vencord (fast)")
-    print("  2) Build fresh Vencord from source (temp dir)")
-    print("  3) BetterDiscord plugin")
+    print("\nDiscord setup:")
+    print("  1) Vencord (Pre-built)")
+    print("  2) Vencord (Build from source)")
+    print("  3) BetterDiscord")
     print("  4) Skip")
     choice = input("Select [1-4] (default 1): ").strip() or "1"
     if choice == "1":
@@ -618,11 +869,12 @@ def run_cli():
 
 
 if __name__ == "__main__":
+    is_uninstall = "--uninstall" in sys.argv
     if "--cli" in sys.argv:
-        run_cli()
+        run_cli(start_uninstall=is_uninstall)
     else:
         try:
-            run_gui()
+            run_gui(start_uninstall=is_uninstall)
         except Exception as exc:
             print(f"GUI unavailable ({exc}), switching to CLI mode...")
-            run_cli()
+            run_cli(start_uninstall=is_uninstall)

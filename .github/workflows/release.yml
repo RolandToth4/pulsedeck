@@ -122,15 +122,26 @@ jobs:
       - name: Build PulseDeck-Companion.exe
         run: |
           pyinstaller --noconfirm --onefile --noconsole --name PulseDeck-Companion `
+            --icon assets/pulsedeck.ico `
             --paths companion `
             --hidden-import pystray._win32 `
             --hidden-import PIL._tkinter_finder `
+            --hidden-import PIL.ImageTk `
+            --hidden-import qrcode `
+            --add-data "assets/pulsedeck.png;assets" `
+            --add-data "assets/pulsedeck.ico;assets" `
             companion/tray_app.py
 
       - name: Build PulseDeck-Installer.exe
         run: |
           pyinstaller --noconfirm --onefile --noconsole --name PulseDeck-Installer `
+            --icon assets/pulsedeck.ico `
             --hidden-import psutil `
+            --hidden-import PIL._tkinter_finder `
+            --hidden-import PIL.ImageTk `
+            --hidden-import qrcode `
+            --add-data "assets/pulsedeck.png;assets" `
+            --add-data "assets/pulsedeck.ico;assets" `
             --add-data "dist/PulseDeck-Companion.exe;." `
             --add-data "discord-plugins/vencord/pulseDeckBridge/index.tsx;discord-plugins/vencord/pulseDeckBridge" `
             --add-data "discord-plugins/betterdiscord/PulseDeckBridge.plugin.js;discord-plugins/betterdiscord" `

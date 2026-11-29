@@ -2,15 +2,13 @@ package com.pulsedeck.hud.util
 
 import android.content.Context
 import android.content.Intent
-import androidx.core.content.FileProvider
+import android.net.Uri
 import com.google.gson.Gson
 import com.google.gson.annotations.SerializedName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.io.File
-import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
 
 data class UpdateInfo(
@@ -43,7 +41,7 @@ object AppUpdater {
     private val gson = Gson()
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -99,104 +97,17 @@ object AppUpdater {
         }
 
         val info = checkForUpdate(currentVersion)
-        val candidateUrls = buildList {
-            if (info != null) add(info.downloadUrl)
-            if (DIRECT_APK_URL !in this) add(DIRECT_APK_URL)
-        }
-
-        val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-        val apkFile = File(updatesDir, "PulseDeck.apk")
-
-        var downloaded = false
-        var lastError = "Failed to download update."
-
-        withContext(Dispatchers.IO) {
-            for (url in candidateUrls) {
-                try {
-                    val req = Request.Builder()
-                        .url(url)
-                        .header("User-Agent", "PulseDeck-Updater")
-                        .build()
-                    client.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) {
-                            lastError = "Download failed (HTTP ${resp.code})"
-                            return@use
-                        }
-                        val body = resp.body ?: run {
-                            lastError = "Empty APK response"
-                            return@use
-                        }
-
-                        if (apkFile.exists()) {
-                            apkFile.delete()
-                        }
-
-                        val totalBytes = body.contentLength()
-                        var bytesReadTotal = 0L
-                        var lastReportedPct = -1
-
-                        withContext(Dispatchers.Main) {
-                            onProgress("Downloading APK...")
-                        }
-
-                        body.byteStream().use { input ->
-                            FileOutputStream(apkFile).use { output ->
-                                val buffer = ByteArray(16 * 1024)
-                                while (true) {
-                                    val read = input.read(buffer)
-                                    if (read == -1) break
-                                    output.write(buffer, 0, read)
-                                    bytesReadTotal += read
-
-                                    if (totalBytes > 0) {
-                                        val pct = ((bytesReadTotal * 100) / totalBytes).toInt()
-                                        if (pct != lastReportedPct && (pct % 5 == 0 || pct == 100)) {
-                                            lastReportedPct = pct
-                                            withContext(Dispatchers.Main) {
-                                                onProgress("Downloading... $pct%")
-                                            }
-                                        }
-                                    }
-                                }
-                                output.flush()
-                            }
-                        }
-
-                        if (apkFile.exists() && apkFile.length() > 0) {
-                            downloaded = true
-                        }
-                    }
-                } catch (e: Exception) {
-                    lastError = "Download error: ${e.message ?: e.javaClass.simpleName}"
-                }
-                if (downloaded) break
-            }
-        }
-
-        if (!downloaded || !apkFile.exists() || apkFile.length() <= 0L) {
-            withContext(Dispatchers.Main) {
-                onProgress(lastError)
-            }
-            return
-        }
+        val targetUrl = info?.downloadUrl ?: DIRECT_APK_URL
 
         withContext(Dispatchers.Main) {
             try {
-                onProgress("Launching installer...")
-                val uri = FileProvider.getUriForFile(
-                    context,
-                    "${context.packageName}.fileprovider",
-                    apkFile
-                )
-                val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(uri, "application/vnd.android.package-archive")
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                context.startActivity(installIntent)
-                onProgress("Installer opened.")
+                context.startActivity(intent)
+                onProgress("Opened APK download in browser.")
             } catch (e: Exception) {
-                onProgress("Install error: ${e.message ?: e.javaClass.simpleName}")
+                onProgress("Update error: ${e.message ?: e.javaClass.simpleName}")
             }
         }
     }

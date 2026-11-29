@@ -34,7 +34,7 @@ class OledPreservationEngine(
     private val scope: CoroutineScope,
     var activeCooldownSec: Int = 30,
     var driftIntervalSec: Int = 60,
-    driftRadiusPx: Float = 36f
+    driftRadiusPx: Float = 64f
 ) {
     private val _mode = MutableStateFlow(OledMode.ACTIVE)
     val mode: StateFlow<OledMode> = _mode.asStateFlow()
