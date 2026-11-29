@@ -248,7 +248,12 @@ def _patch_discord_with_dist(dist_dir: Path, log: Callable[[str], None]):
 
     for res_dir in _find_discord_resource_dirs():
         app_dir = res_dir / "app"
+        app_asar = res_dir / "app.asar"
+        orig_asar = res_dir / "_app.asar"
         try:
+            if app_asar.exists() and not orig_asar.exists():
+                app_asar.rename(orig_asar)
+                log(f"Renamed app.asar -> _app.asar in {res_dir}")
             app_dir.mkdir(parents=True, exist_ok=True)
             (app_dir / "package.json").write_text(
                 json.dumps({"name": "discord", "main": "index.js"}, indent=2),
@@ -262,7 +267,9 @@ def _patch_discord_with_dist(dist_dir: Path, log: Callable[[str], None]):
             log(f"Patched Discord client at: {res_dir}")
             patched_any = True
         except PermissionError:
-            log(f"Skipped {res_dir} (permission denied — run as admin/sudo to patch system Discord).")
+            log(f"Skipped {res_dir} (permission denied — quit Discord first or run as admin).")
+        except OSError as exc:
+            log(f"Skipped {res_dir} ({exc} — quit Discord completely and try again).")
 
     if not patched_any:
         log("No local Discord or Vesktop installation found to auto-patch.")
