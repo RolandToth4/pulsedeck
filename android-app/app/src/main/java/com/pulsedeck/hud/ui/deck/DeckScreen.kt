@@ -1,0 +1,423 @@
+package com.pulsedeck.hud.ui.deck
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.pulsedeck.hud.data.model.DiscordData
+import com.pulsedeck.hud.data.model.HostProfile
+import com.pulsedeck.hud.data.model.MediaData
+import com.pulsedeck.hud.data.model.PcTelemetry
+import com.pulsedeck.hud.data.model.PingMetrics
+import com.pulsedeck.hud.data.network.HostRuntimeState
+import com.pulsedeck.hud.engine.OledMode
+import com.pulsedeck.hud.engine.OledPreservationEngine
+import com.pulsedeck.hud.engine.burnInDrift
+import com.pulsedeck.hud.ui.components.AmbientGlowBackground
+import com.pulsedeck.hud.ui.components.OsBadgeIcon
+import com.pulsedeck.hud.ui.deck.tabs.ChronometerTab
+import com.pulsedeck.hud.ui.deck.tabs.DiscordDeckTab
+import com.pulsedeck.hud.ui.deck.tabs.MediaDeckTab
+import com.pulsedeck.hud.ui.deck.tabs.PcTelemetryTab
+import com.pulsedeck.hud.ui.theme.DefaultPulseAccent
+import com.pulsedeck.hud.ui.theme.TextActiveDim
+import com.pulsedeck.hud.ui.theme.TextActiveHigh
+import com.pulsedeck.hud.util.WakeOnLan
+import kotlinx.coroutines.launch
+
+sealed interface DeckPage {
+    val key: String
+
+    data object Clock : DeckPage {
+        override val key: String = "clock"
+    }
+
+    data class PcTelemetryPage(val hostId: String) : DeckPage {
+        override val key: String = "pc_telemetry_$hostId"
+    }
+
+    data class PcMedia(val hostId: String) : DeckPage {
+        override val key: String = "pc_media_$hostId"
+    }
+
+    data class PcDiscord(val hostId: String) : DeckPage {
+        override val key: String = "pc_discord_$hostId"
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun DeckScreen(
+    hostProfiles: List<HostProfile>,
+    hostStates: Map<String, HostRuntimeState>,
+    oledEngine: OledPreservationEngine,
+    accentColor: Color = DefaultPulseAccent,
+    fontFamily: FontFamily = FontFamily.SansSerif,
+    clockStyle: String = "digital",
+    onOpenGateway: () -> Unit,
+    onMediaCommand: (hostId: String, command: String, value: Any?) -> Unit,
+    onDiscordCommand: (hostId: String, command: String, soundId: String?, guildId: String?) -> Unit,
+    onTriggerWol: (hostId: String) -> Unit
+) {
+    val oledMode by oledEngine.mode.collectAsState()
+    val isPassive = oledMode == OledMode.PASSIVE
+    val ambientColor by oledEngine.ambientColor.collectAsState()
+
+    val discordFlags = hostProfiles.map { profile ->
+        profile.id to (hostStates[profile.id]?.telemetry?.discord?.connected == true)
+    }
+
+    val pages = remember(hostProfiles, discordFlags) {
+        buildList {
+            add(DeckPage.Clock)
+            for (profile in hostProfiles) {
+                add(DeckPage.PcTelemetryPage(profile.id))
+                add(DeckPage.PcMedia(profile.id))
+                if (hostStates[profile.id]?.telemetry?.discord?.connected == true) {
+                    add(DeckPage.PcDiscord(profile.id))
+                }
+            }
+        }
+    }
+
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { pages.size })
+    val coroutineScope = rememberCoroutineScope()
+
+    var trackedPage by remember { mutableStateOf<DeckPage>(DeckPage.Clock) }
+
+    LaunchedEffect(pagerState.currentPage, pages) {
+        pages.getOrNull(pagerState.currentPage)?.let { current ->
+            trackedPage = current
+        }
+    }
+
+    LaunchedEffect(pages) {
+        val exactIdx = pages.indexOf(trackedPage)
+        if (exactIdx >= 0 && exactIdx != pagerState.currentPage) {
+            pagerState.scrollToPage(exactIdx)
+        } else if (exactIdx < 0 && trackedPage is DeckPage.PcDiscord) {
+            val hostId = (trackedPage as DeckPage.PcDiscord).hostId
+            val fallbackIdx = pages.indexOf(DeckPage.PcTelemetryPage(hostId)).coerceAtLeast(0)
+            pagerState.scrollToPage(fallbackIdx)
+        }
+    }
+
+    val currentPageObj = pages.getOrNull(pagerState.currentPage) ?: DeckPage.Clock
+    val expandedHostId: String? = when (currentPageObj) {
+        is DeckPage.PcTelemetryPage -> currentPageObj.hostId
+        is DeckPage.PcMedia -> currentPageObj.hostId
+        is DeckPage.PcDiscord -> currentPageObj.hostId
+        DeckPage.Clock -> null
+    }
+
+    val focusedOrPlayingState: HostRuntimeState? = remember(expandedHostId, hostProfiles, hostStates) {
+        if (expandedHostId != null) {
+            hostStates[expandedHostId]
+        } else {
+            hostProfiles.asSequence()
+                .mapNotNull { hostStates[it.id] }
+                .firstOrNull { it.isConnected && it.telemetry.media.status.equals("Playing", ignoreCase = true) }
+                ?: hostProfiles.asSequence()
+                    .mapNotNull { hostStates[it.id] }
+                    .firstOrNull { it.isConnected }
+        }
+    }
+
+    val activeAlbumArt = focusedOrPlayingState?.albumArtBase64
+    val isMediaPlaying = focusedOrPlayingState?.let {
+        it.isConnected && it.telemetry.media.status.equals("Playing", ignoreCase = true)
+    } ?: false
+
+    LaunchedEffect(activeAlbumArt) {
+        oledEngine.updateAlbumArt(activeAlbumArt)
+    }
+
+    val primaryHostLatency = focusedOrPlayingState?.latencyMs
+        ?: hostProfiles.firstOrNull()?.let { hostStates[it.id]?.latencyMs }
+        ?: -1L
+
+    val pingMetrics = remember(primaryHostLatency) {
+        PingMetrics(pcLatencyMs = primaryHostLatency)
+    }
+
+    fun scrollToPage(target: DeckPage) {
+        val idx = pages.indexOf(target)
+        if (idx >= 0) {
+            oledEngine.onUserInteraction()
+            coroutineScope.launch {
+                pagerState.animateScrollToPage(idx)
+            }
+        }
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                detectTapGestures(onTap = {
+                    oledEngine.onUserInteraction()
+                })
+            }
+    ) {
+        val screenWidthPx = constraints.maxWidth
+        val screenHeightPx = constraints.maxHeight
+
+        LaunchedEffect(screenWidthPx, screenHeightPx) {
+            oledEngine.setDynamicBounds(screenWidthPx, screenHeightPx)
+        }
+
+        AmbientGlowBackground(
+            oledMode = oledMode,
+            albumArtColor = ambientColor,
+            isMediaPlaying = isMediaPlaying,
+            fallbackAccent = accentColor
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .burnInDrift(oledEngine)
+        ) {
+            HorizontalPager(
+                state = pagerState,
+                key = { idx -> pages.getOrNull(idx)?.key ?: "page_$idx" },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(top = 24.dp, bottom = 8.dp)
+            ) { pageIndex ->
+                when (val page = pages.getOrNull(pageIndex) ?: DeckPage.Clock) {
+                    DeckPage.Clock -> ChronometerTab(
+                        pingMetrics = pingMetrics,
+                        clockStyle = clockStyle,
+                        fontFamily = fontFamily,
+                        accentColor = accentColor,
+                        oledMode = oledMode
+                    )
+
+                    is DeckPage.PcTelemetryPage -> {
+                        val profile = hostProfiles.firstOrNull { it.id == page.hostId }
+                            ?: HostProfile(id = page.hostId)
+                        val state = hostStates[page.hostId]
+                        PcTelemetryTab(
+                            telemetry = state?.telemetry ?: PcTelemetry(),
+                            hostName = profile.name,
+                            isConnected = state?.isConnected == true,
+                            hasMac = WakeOnLan.isValidMac(profile.mac),
+                            wolRemainingSec = state?.wolRemainingSec ?: 0,
+                            wolMessage = state?.wolMessage,
+                            onTriggerWol = {
+                                oledEngine.onUserInteraction()
+                                onTriggerWol(profile.id)
+                            },
+                            oledMode = oledMode,
+                            accentColor = accentColor,
+                            fontFamily = fontFamily
+                        )
+                    }
+
+                    is DeckPage.PcMedia -> {
+                        val state = hostStates[page.hostId]
+                        MediaDeckTab(
+                            media = state?.telemetry?.media ?: MediaData(),
+                            albumArtBase64 = state?.albumArtBase64,
+                            oledMode = oledMode,
+                            accentColor = accentColor,
+                            onTransportCommand = { cmd, valArg ->
+                                onMediaCommand(page.hostId, cmd, valArg)
+                            }
+                        )
+                    }
+
+                    is DeckPage.PcDiscord -> {
+                        val state = hostStates[page.hostId]
+                        DiscordDeckTab(
+                            discord = state?.telemetry?.discord ?: DiscordData(),
+                            oledMode = oledMode,
+                            accentColor = accentColor,
+                            fontFamily = fontFamily,
+                            onDiscordCommand = { cmd, soundId, guildId ->
+                                oledEngine.onUserInteraction()
+                                onDiscordCommand(page.hostId, cmd, soundId, guildId)
+                            }
+                        )
+                    }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = !isPassive,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.align(Alignment.TopCenter)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        NavTabText(
+                            label = "Clock",
+                            selected = currentPageObj is DeckPage.Clock,
+                            fontFamily = fontFamily,
+                            onClick = { scrollToPage(DeckPage.Clock) }
+                        )
+
+                        hostProfiles.forEach { profile ->
+                            val isExpanded = expandedHostId == profile.id
+                            val hasDiscord = hostStates[profile.id]?.telemetry?.discord?.connected == true
+
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (isExpanded) Color(0x24FFFFFF) else Color.Transparent)
+                                    .padding(horizontal = if (isExpanded) 10.dp else 2.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                NavTabText(
+                                    label = profile.name,
+                                    selected = currentPageObj == DeckPage.PcTelemetryPage(profile.id),
+                                    fontFamily = fontFamily,
+                                    onClick = { scrollToPage(DeckPage.PcTelemetryPage(profile.id)) }
+                                )
+
+                                AnimatedVisibility(
+                                    visible = isExpanded,
+                                    enter = fadeIn() + expandHorizontally(),
+                                    exit = fadeOut() + shrinkHorizontally()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(start = 10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        NavTabText(
+                                            label = "Media",
+                                            selected = currentPageObj == DeckPage.PcMedia(profile.id),
+                                            fontFamily = fontFamily,
+                                            onClick = { scrollToPage(DeckPage.PcMedia(profile.id)) }
+                                        )
+                                        if (hasDiscord) {
+                                            NavTabText(
+                                                label = "Discord",
+                                                selected = currentPageObj == DeckPage.PcDiscord(profile.id),
+                                                fontFamily = fontFamily,
+                                                onClick = { scrollToPage(DeckPage.PcDiscord(profile.id)) }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(start = 12.dp)
+                    ) {
+                        val activeOs = if (focusedOrPlayingState?.isConnected == true) {
+                            focusedOrPlayingState.telemetry.os
+                        } else {
+                            ""
+                        }
+                        if (activeOs.isNotBlank()) {
+                            OsBadgeIcon(
+                                os = activeOs,
+                                tint = TextActiveDim,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(2.dp))
+                        }
+
+                        IconButton(
+                            onClick = onOpenGateway,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(Color(0x33000000))
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Settings,
+                                contentDescription = "Settings",
+                                tint = TextActiveDim,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NavTabText(
+    label: String,
+    selected: Boolean,
+    fontFamily: FontFamily,
+    onClick: () -> Unit
+) {
+    Text(
+        text = label,
+        color = if (selected) TextActiveHigh else TextActiveDim,
+        fontSize = 13.sp,
+        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+        fontFamily = fontFamily,
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 4.dp, horizontal = 4.dp)
+    )
+}

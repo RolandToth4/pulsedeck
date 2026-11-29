@@ -1,0 +1,403 @@
+import definePlugin from "@utils/types";
+import { findByCodeLazy, findByPropsLazy, findStoreLazy } from "@webpack";
+import {
+    ChannelStore,
+    FluxDispatcher,
+    GuildStore,
+    RestAPI,
+    SelectedChannelStore,
+    UserStore
+} from "@webpack/common";
+
+const VoiceStateStore = findStoreLazy("VoiceStateStore");
+const MediaEngineStore = findStoreLazy("MediaEngineStore");
+const ApplicationStreamingStore = findStoreLazy("ApplicationStreamingStore");
+const SoundboardStore = findStoreLazy("SoundboardStore");
+const RunningGameStore = findStoreLazy("RunningGameStore");
+
+const VoiceActions = findByPropsLazy("toggleSelfMute", "toggleSelfDeaf");
+const VideoActions = findByPropsLazy("setVideoEnabled");
+const VoiceChannelActions = findByPropsLazy("selectVoiceChannel");
+const StreamActions = findByPropsLazy("stopStream");
+const startStreamFn = findByCodeLazy("STREAM_START");
+const stopStreamFn = findByCodeLazy("STREAM_STOP");
+
+const BRIDGE_URL = "ws://127.0.0.1:4243";
+
+let ws: WebSocket | null = null;
+let reconnectTimer: number | null = null;
+let syncTimer: number | null = null;
+let stopped = false;
+
+interface SoundEntry {
+    id: string;
+    name: string;
+    emoji: string;
+    guild_id: string;
+}
+
+function collectRawSounds(currentGuildId: string | null): Array<{ sound: any; guildId: string }> {
+    const collected: Array<{ sound: any; guildId: string }> = [];
+
+    const pushGroup = (group: any, fallbackGuildId: string) => {
+        if (!group) return;
+        const items = Array.isArray(group)
+            ? group
+            : typeof group?.values === "function"
+                ? Array.from(group.values())
+                : [];
+        for (const s of items) {
+            const gId = String(s?.guildId ?? fallbackGuildId ?? "0") || "0";
+            collected.push({ sound: s, guildId: gId });
+        }
+    };
+
+    const rawMap = SoundboardStore?.getSounds?.();
+    if (rawMap) {
+        if (typeof rawMap.entries === "function") {
+            for (const [mapKey, group] of rawMap.entries()) {
+                pushGroup(group, String(mapKey ?? "0"));
+            }
+        } else if (typeof rawMap === "object") {
+            for (const [mapKey, group] of Object.entries(rawMap)) {
+                pushGroup(group, String(mapKey ?? "0"));
+            }
+        }
+    }
+
+    if (collected.length === 0) {
+        pushGroup(SoundboardStore?.getSoundsForGuild?.("0"), "0");
+        if (currentGuildId) {
+            pushGroup(SoundboardStore?.getSoundsForGuild?.(currentGuildId), currentGuildId);
+        }
+    }
+
+    return collected;
+}
+
+function getSoundboardList(currentGuildId: string | null, inVoice: boolean): SoundEntry[] {
+    if (!inVoice) return [];
+
+    try {
+        const serverSounds: SoundEntry[] = [];
+        const defaultSounds: SoundEntry[] = [];
+        const seen = new Set<string>();
+
+        for (const { sound: s, guildId } of collectRawSounds(currentGuildId)) {
+            const isDefault = guildId === "0";
+            const isCurrentGuild = currentGuildId != null && guildId === currentGuildId;
+            if (!isDefault && !isCurrentGuild) continue;
+
+            const id = String(s?.soundId ?? s?.id ?? "");
+            if (!id || seen.has(id)) continue;
+            seen.add(id);
+
+            const entry: SoundEntry = {
+                id,
+                name: String(s?.name ?? "Sound"),
+                emoji: String(s?.emojiName ?? ""),
+                guild_id: guildId
+            };
+
+            if (isCurrentGuild) {
+                serverSounds.push(entry);
+            } else {
+                defaultSounds.push(entry);
+            }
+        }
+
+        return [...serverSounds, ...defaultSounds].slice(0, 64);
+    } catch {
+        return [];
+    }
+}
+
+function getActiveStream(userId?: string): any {
+    return ApplicationStreamingStore?.getCurrentUserActiveStream?.()
+        ?? (userId ? ApplicationStreamingStore?.getStreamerActiveStreamMetadata?.(userId) : null);
+}
+
+function encodeStreamKey(activeStream: any, fallbackUserId?: string): string | null {
+    if (!activeStream) return null;
+    if (typeof activeStream === "string") return activeStream;
+    if (typeof activeStream.streamKey === "string" && activeStream.streamKey) {
+        return activeStream.streamKey;
+    }
+    const guildId = activeStream.guildId ?? null;
+    const channelId = activeStream.channelId ?? SelectedChannelStore?.getVoiceChannelId?.();
+    const ownerId = activeStream.ownerId ?? fallbackUserId;
+    if (!channelId || !ownerId) return null;
+    return guildId ? `guild:${guildId}:${channelId}:${ownerId}` : `call:${channelId}:${ownerId}`;
+}
+
+function clickStreamButtonInDom(isStop: boolean): boolean {
+    try {
+        const buttons = Array.from(
+            document.querySelectorAll<HTMLButtonElement>('[class*="actionButtons"] button, button[aria-label]')
+        );
+        const target = buttons.find(btn => {
+            const label = (btn.getAttribute("aria-label") ?? "").toLowerCase();
+            if (isStop) {
+                return label.includes("stop streaming") || label.includes("stop screen");
+            }
+            return label.includes("share your screen") || label.includes("share screen") || label.includes("screen share");
+        });
+        if (target) {
+            target.click();
+            return true;
+        }
+        const actionButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[class*="actionButtons"] button'));
+        if (!isStop && actionButtons.length >= 2) {
+            actionButtons[1].click();
+            return true;
+        }
+    } catch {
+        // Ignore DOM fallback errors
+    }
+    return false;
+}
+
+function buildStatePayload() {
+    const userId = UserStore?.getCurrentUser?.()?.id;
+    const channelId = SelectedChannelStore?.getVoiceChannelId?.();
+    const channel = channelId ? ChannelStore?.getChannel?.(channelId) : null;
+    const guildId = channel?.guild_id ?? null;
+    const guild = guildId ? GuildStore?.getGuild?.(guildId) : null;
+
+    const selfMute = Boolean(
+        MediaEngineStore?.isSelfMute?.() ??
+        (userId ? VoiceStateStore?.isSelfMute?.(userId) : false)
+    );
+    const selfDeaf = Boolean(
+        MediaEngineStore?.isSelfDeaf?.() ??
+        (userId ? VoiceStateStore?.isSelfDeaf?.(userId) : false)
+    );
+    const videoEnabled = Boolean(MediaEngineStore?.isVideoEnabled?.());
+    const activeStream = getActiveStream(userId);
+
+    return {
+        type: "discord_state",
+        in_voice: Boolean(channelId),
+        channel_name: channel?.name ?? "",
+        guild_name: guild?.name ?? "",
+        self_mute: selfMute,
+        self_deaf: selfDeaf,
+        video_enabled: videoEnabled,
+        streaming: Boolean(activeStream),
+        soundboard: getSoundboardList(guildId, Boolean(channelId))
+    };
+}
+
+function pushState() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    try {
+        ws.send(JSON.stringify(buildStatePayload()));
+    } catch {
+        // Ignore transient socket errors
+    }
+}
+
+async function startScreenShare(guildId: string | null, channelId: string): Promise<boolean> {
+    const startFn = typeof startStreamFn === "function"
+        ? startStreamFn
+        : (typeof StreamActions?.startStream === "function" ? StreamActions.startStream : null);
+
+    if (startFn) {
+        try {
+            const game = RunningGameStore?.getVisibleGame?.();
+            if (game?.pid) {
+                startFn(guildId, channelId, {
+                    pid: game.pid,
+                    sourceName: game.name ?? "Game",
+                    sound: true
+                });
+                return true;
+            }
+
+            const mediaEngine = MediaEngineStore?.getMediaEngine?.();
+            const discordNative = (window as any)?.DiscordNative;
+            let sources: any[] = [];
+
+            if (typeof mediaEngine?.getDesktopSources === "function") {
+                sources = await Promise.resolve(mediaEngine.getDesktopSources({ types: ["screen"] }));
+            } else if (typeof discordNative?.desktopCapture?.getDesktopCaptureSources === "function") {
+                sources = await Promise.resolve(discordNative.desktopCapture.getDesktopCaptureSources({ types: ["screen"] }));
+            }
+
+            const primaryScreen = Array.isArray(sources) ? sources[0] : null;
+            if (primaryScreen?.id) {
+                startFn(guildId, channelId, {
+                    sourceId: primaryScreen.id,
+                    sourceName: primaryScreen.name ?? "Screen",
+                    sound: true
+                });
+                return true;
+            }
+        } catch (err) {
+            console.warn("[PulseDeckBridge] startStream failed, falling back to UI picker:", err);
+        }
+    }
+
+    return clickStreamButtonInDom(false);
+}
+
+async function handleCommand(raw: string) {
+    try {
+        const msg = JSON.parse(raw);
+        const action = msg?.action;
+        const userId = UserStore?.getCurrentUser?.()?.id;
+
+        switch (action) {
+            case "toggle_mute":
+                VoiceActions?.toggleSelfMute?.();
+                break;
+
+            case "toggle_deaf":
+                VoiceActions?.toggleSelfDeaf?.();
+                break;
+
+            case "toggle_video": {
+                const currentlyOn = Boolean(MediaEngineStore?.isVideoEnabled?.());
+                VideoActions?.setVideoEnabled?.(!currentlyOn);
+                break;
+            }
+
+            case "toggle_stream": {
+                const activeStream = getActiveStream(userId);
+                if (activeStream) {
+                    const key = encodeStreamKey(activeStream, userId);
+                    const stopFn = typeof stopStreamFn === "function"
+                        ? stopStreamFn
+                        : (typeof StreamActions?.stopStream === "function" ? StreamActions.stopStream : null);
+                    let stoppedOk = false;
+                    if (key && stopFn) {
+                        try {
+                            stopFn(key);
+                            stoppedOk = true;
+                        } catch (err) {
+                            console.warn("[PulseDeckBridge] stopStream failed:", err);
+                        }
+                    }
+                    if (!stoppedOk) {
+                        clickStreamButtonInDom(true);
+                    }
+                } else {
+                    const channelId = SelectedChannelStore?.getVoiceChannelId?.();
+                    const channel = channelId ? ChannelStore?.getChannel?.(channelId) : null;
+                    if (channelId) {
+                        await startScreenShare(channel?.guild_id ?? null, channelId);
+                    }
+                }
+                break;
+            }
+
+            case "disconnect":
+                VoiceChannelActions?.selectVoiceChannel?.(null);
+                break;
+
+            case "play_sound": {
+                const channelId = SelectedChannelStore?.getVoiceChannelId?.();
+                const soundId = msg?.sound_id;
+                const guildId = msg?.guild_id;
+                if (channelId && soundId) {
+                    try {
+                        const body: Record<string, string> = { sound_id: String(soundId) };
+                        if (guildId && String(guildId) !== "0") {
+                            body.source_guild_id = String(guildId);
+                        }
+                        await RestAPI.post({
+                            url: `/channels/${channelId}/send-soundboard-sound`,
+                            body
+                        });
+                    } catch (err) {
+                        console.warn("[PulseDeckBridge] play_sound failed:", err);
+                    }
+                }
+                break;
+            }
+        }
+
+        window.setTimeout(pushState, 120);
+    } catch {
+        // Ignore malformed payloads
+    }
+}
+
+function connectBridge() {
+    if (stopped) return;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+
+    try {
+        ws = new WebSocket(BRIDGE_URL);
+        ws.onopen = () => {
+            pushState();
+        };
+        ws.onmessage = ev => {
+            if (typeof ev.data === "string") {
+                void handleCommand(ev.data);
+            }
+        };
+        ws.onclose = () => {
+            ws = null;
+            if (!stopped && reconnectTimer === null) {
+                reconnectTimer = window.setTimeout(() => {
+                    reconnectTimer = null;
+                    connectBridge();
+                }, 3000);
+            }
+        };
+        ws.onerror = () => {
+            ws?.close();
+        };
+    } catch {
+        if (!stopped && reconnectTimer === null) {
+            reconnectTimer = window.setTimeout(() => {
+                reconnectTimer = null;
+                connectBridge();
+            }, 3000);
+        }
+    }
+}
+
+const FLUX_EVENTS = [
+    "VOICE_STATE_UPDATES",
+    "VOICE_CHANNEL_SELECT",
+    "AUDIO_TOGGLE_SELF_MUTE",
+    "AUDIO_TOGGLE_SELF_DEAF",
+    "MEDIA_ENGINE_SET_VIDEO_ENABLED",
+    "STREAM_CREATE",
+    "STREAM_DELETE",
+    "SOUNDBOARD_SOUNDS_RECEIVED"
+];
+
+export default definePlugin({
+    name: "PulseDeckBridge",
+    description: "Bridges Discord voice, camera, screen share, and soundboard controls to the local PulseDeck Companion daemon.",
+    authors: [{ name: "PulseDeck", id: 0n }],
+
+    start() {
+        stopped = false;
+        connectBridge();
+        for (const ev of FLUX_EVENTS) {
+            FluxDispatcher.subscribe(ev, pushState);
+        }
+        syncTimer = window.setInterval(pushState, 2000);
+    },
+
+    stop() {
+        stopped = true;
+        for (const ev of FLUX_EVENTS) {
+            FluxDispatcher.unsubscribe(ev, pushState);
+        }
+        if (syncTimer !== null) {
+            clearInterval(syncTimer);
+            syncTimer = null;
+        }
+        if (reconnectTimer !== null) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+        }
+        ws?.close();
+        ws = null;
+    }
+});

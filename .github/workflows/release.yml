@@ -1,0 +1,174 @@
+name: Build & Release PulseDeck
+
+on:
+  push:
+    branches: [ main ]
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout PulseDeck
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Accept Android SDK Licenses
+        run: yes | sdkmanager --licenses || true
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      - name: Decode Release Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > android-app/app/release.keystore
+            echo "Decoded release.keystore successfully."
+          else
+            echo "KEYSTORE_BASE64 secret not set; falling back to debug signing."
+          fi
+
+      - name: Build Release APK
+        working-directory: android-app
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          gradle assembleRelease --no-daemon --stacktrace
+          mkdir -p out
+          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          cp "$APK_PATH" out/PulseDeck.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PulseDeck-APK
+          path: android-app/out/PulseDeck.apk
+          retention-days: 14
+
+  build-vencord-bundle:
+    name: Build Pre-Injected Vencord Dist
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout PulseDeck
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Clone & Build Vencord with PulseDeckBridge
+        run: |
+          git clone --depth 1 https://github.com/Vendicated/Vencord.git /tmp/Vencord
+          mkdir -p /tmp/Vencord/src/userplugins/pulseDeckBridge
+          cp discord-plugins/vencord/pulseDeckBridge/index.tsx /tmp/Vencord/src/userplugins/pulseDeckBridge/index.tsx
+          cd /tmp/Vencord
+          pnpm install --no-frozen-lockfile
+          pnpm build
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cd /tmp/Vencord/dist
+          zip -r "$GITHUB_WORKSPACE/out/vencord-pulsedeck-dist.zip" .
+
+      - name: Upload Vencord Bundle Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vencord-pulsedeck-dist
+          path: out/vencord-pulsedeck-dist.zip
+          retention-days: 14
+
+  build-windows-installer:
+    name: Build Windows Companion & GUI Installer
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout PulseDeck
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller
+          pip install -r companion/requirements.txt
+
+      - name: Build PulseDeck-Companion.exe
+        run: |
+          pyinstaller --noconfirm --onefile --noconsole --name PulseDeck-Companion `
+            --paths companion `
+            --hidden-import pystray._win32 `
+            --hidden-import PIL._tkinter_finder `
+            companion/tray_app.py
+
+      - name: Build PulseDeck-Installer.exe
+        run: |
+          pyinstaller --noconfirm --onefile --noconsole --name PulseDeck-Installer `
+            --hidden-import psutil `
+            --add-data "dist/PulseDeck-Companion.exe;." `
+            --add-data "discord-plugins/vencord/pulseDeckBridge/index.tsx;discord-plugins/vencord/pulseDeckBridge" `
+            --add-data "discord-plugins/betterdiscord/PulseDeckBridge.plugin.js;discord-plugins/betterdiscord" `
+            installer/installer_gui.py
+
+      - name: Upload Windows Executables
+        uses: actions/upload-artifact@v4
+        with:
+          name: PulseDeck-Windows
+          path: |
+            dist/PulseDeck-Companion.exe
+            dist/PulseDeck-Installer.exe
+          retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-android, build-vencord-bundle, build-windows-installer]
+
+    steps:
+      - name: Checkout PulseDeck
+        uses: actions/checkout@v4
+
+      - name: Download All Build Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Include BetterDiscord Plugin
+        run: |
+          cp discord-plugins/betterdiscord/PulseDeckBridge.plugin.js release-assets/PulseDeckBridge.plugin.js
+          ls -lh release-assets
+
+      - name: Publish Latest Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: "PulseDeck Latest (Build #${{ github.run_number }})"
+          make_latest: true
+          files: release-assets/*

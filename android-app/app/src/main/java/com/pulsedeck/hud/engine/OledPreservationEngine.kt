@@ -1,0 +1,215 @@
+package com.pulsedeck.hud.engine
+
+import android.app.Activity
+import android.graphics.BitmapFactory
+import android.util.Base64
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateIntOffsetAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.offset
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.IntOffset
+import androidx.palette.graphics.Palette
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.random.Random
+
+enum class OledMode {
+    ACTIVE,
+    PASSIVE
+}
+
+class OledPreservationEngine(
+    private val scope: CoroutineScope,
+    var activeCooldownSec: Int = 30,
+    var driftIntervalSec: Int = 60,
+    driftRadiusPx: Float = 36f
+) {
+    private val _mode = MutableStateFlow(OledMode.ACTIVE)
+    val mode: StateFlow<OledMode> = _mode.asStateFlow()
+
+    private val _driftOffset = MutableStateFlow(IntOffset.Zero)
+    val driftOffset: StateFlow<IntOffset> = _driftOffset.asStateFlow()
+
+    private val _ambientColor = MutableStateFlow<Color?>(null)
+    val ambientColor: StateFlow<Color?> = _ambientColor.asStateFlow()
+
+    private val lastInteractionTime = AtomicLong(System.currentTimeMillis())
+    private var lastArtBase64: String? = null
+
+    var driftRadiusPx: Float = driftRadiusPx
+        set(value) {
+            field = value
+            updateBounds()
+        }
+
+    private var currentWidthPx: Int = 1920
+    private var currentHeightPx: Int = 1080
+
+    var maxDriftX: Int = 36
+        private set
+    var maxDriftY: Int = 24
+        private set
+
+    init {
+        updateBounds()
+        startLifecycleLoop()
+        startDriftLoop()
+    }
+
+    fun onUserInteraction() {
+        lastInteractionTime.set(System.currentTimeMillis())
+        if (_mode.value == OledMode.PASSIVE) {
+            _mode.value = OledMode.ACTIVE
+            _driftOffset.value = IntOffset.Zero
+        }
+    }
+
+    fun updateAlbumArt(artBase64: String?) {
+        if (artBase64 == lastArtBase64) return
+        lastArtBase64 = artBase64
+
+        if (artBase64.isNullOrEmpty()) {
+            _ambientColor.value = null
+            return
+        }
+
+        scope.launch(Dispatchers.Default) {
+            try {
+                val bytes = Base64.decode(artBase64, Base64.DEFAULT)
+                val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                if (bitmap != null) {
+                    val palette = Palette.from(bitmap).generate()
+                    val swatch = palette.vibrantSwatch
+                        ?: palette.lightVibrantSwatch
+                        ?: palette.darkVibrantSwatch
+                        ?: palette.dominantSwatch
+                        ?: palette.mutedSwatch
+
+                    if (swatch != null) {
+                        val hsl = swatch.hsl
+                        val boostedSat = hsl[1].coerceAtLeast(0.45f)
+                        val boostedLight = hsl[2].coerceIn(0.28f, 0.55f)
+                        _ambientColor.value = Color.hsl(hsl[0], boostedSat, boostedLight)
+                    } else {
+                        _ambientColor.value = null
+                    }
+                } else {
+                    _ambientColor.value = null
+                }
+            } catch (_: Exception) {
+                _ambientColor.value = null
+            }
+        }
+    }
+
+    private fun startLifecycleLoop() {
+        scope.launch(Dispatchers.Default) {
+            while (isActive) {
+                delay(1000)
+                val now = System.currentTimeMillis()
+                val idle = (now - lastInteractionTime.get()) > (activeCooldownSec * 1000L)
+
+                if (idle) {
+                    if (_mode.value != OledMode.PASSIVE) {
+                        _mode.value = OledMode.PASSIVE
+                        generateNextDrift()
+                    }
+                } else {
+                    if (_mode.value != OledMode.ACTIVE) {
+                        _mode.value = OledMode.ACTIVE
+                        _driftOffset.value = IntOffset.Zero
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startDriftLoop() {
+        scope.launch(Dispatchers.Default) {
+            while (isActive) {
+                delay((driftIntervalSec * 1000L).coerceAtLeast(10_000L))
+                if (_mode.value == OledMode.PASSIVE) {
+                    generateNextDrift()
+                }
+            }
+        }
+    }
+
+    fun setDynamicBounds(widthPx: Int, heightPx: Int) {
+        currentWidthPx = widthPx
+        currentHeightPx = heightPx
+        updateBounds()
+    }
+
+    private fun updateBounds() {
+        val radius = driftRadiusPx.toInt().coerceAtLeast(10)
+        maxDriftX = radius.coerceAtMost((currentWidthPx * 0.12f).toInt().coerceAtLeast(20))
+        maxDriftY = (radius * 0.65f).toInt().coerceAtMost((currentHeightPx * 0.12f).toInt().coerceAtLeast(15))
+    }
+
+    private fun generateNextDrift() {
+        val prevOffset = _driftOffset.value
+        val minJump = (maxDriftX * 0.4f).toInt().coerceAtLeast(15)
+
+        var bestDx = 0
+        var bestDy = 0
+        var maxDist = -1.0
+
+        for (attempt in 0 until 16) {
+            val candidateX = Random.nextInt(-maxDriftX, maxDriftX + 1)
+            val candidateY = Random.nextInt(-maxDriftY, maxDriftY + 1)
+            val dist = kotlin.math.hypot(
+                (candidateX - prevOffset.x).toDouble(),
+                (candidateY - prevOffset.y).toDouble()
+            )
+            if (dist > maxDist) {
+                maxDist = dist
+                bestDx = candidateX
+                bestDy = candidateY
+            }
+            if (dist >= minJump) {
+                bestDx = candidateX
+                bestDy = candidateY
+                break
+            }
+        }
+
+        _driftOffset.value = IntOffset(bestDx, bestDy)
+    }
+
+    fun applyRefreshRateLock(activity: Activity, force120Hz: Boolean) {
+        try {
+            val window = activity.window
+            val targetHz = if (force120Hz) 120f else 60f
+            val params = window.attributes
+            params.preferredRefreshRate = targetHz
+            window.attributes = params
+        } catch (_: Exception) {
+            // Ignore if display mode switching is not supported
+        }
+    }
+}
+
+@Composable
+fun Modifier.burnInDrift(engine: OledPreservationEngine): Modifier {
+    val currentOffset by engine.driftOffset.collectAsState()
+    val animatedOffset by animateIntOffsetAsState(
+        targetValue = currentOffset,
+        animationSpec = tween(durationMillis = 2400, easing = FastOutSlowInEasing),
+        label = "OledBurnInDrift"
+    )
+
+    return this.offset { animatedOffset }
+}
