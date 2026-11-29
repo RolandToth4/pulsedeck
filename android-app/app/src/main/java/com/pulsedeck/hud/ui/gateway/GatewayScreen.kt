@@ -81,6 +81,7 @@ import com.pulsedeck.hud.ui.theme.PulseSurfaceLight
 import com.pulsedeck.hud.ui.theme.TextActiveDim
 import com.pulsedeck.hud.ui.theme.TextActiveHigh
 import com.pulsedeck.hud.util.AppUpdater
+import com.pulsedeck.hud.util.PortraitCaptureActivity
 import com.pulsedeck.hud.util.WakeOnLan
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -591,10 +592,11 @@ fun GatewayScreen(
                     Button(
                         onClick = {
                             val opts = ScanOptions().apply {
+                                setCaptureActivity(PortraitCaptureActivity::class.java)
                                 setDesiredBarcodeFormats(ScanOptions.QR_CODE)
                                 setPrompt("Scan PulseDeck Pairing QR")
                                 setBeepEnabled(false)
-                                setOrientationLocked(false)
+                                setOrientationLocked(true)
                             }
                             qrLauncher.launch(opts)
                         },

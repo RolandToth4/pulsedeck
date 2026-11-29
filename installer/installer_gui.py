@@ -8,10 +8,12 @@ import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 import urllib.request
 import uuid
@@ -105,6 +107,125 @@ def _run_cmd_stream(cmd: List[str], cwd: Optional[Path], log: Callable[[str], No
     return proc.wait()
 
 
+def _kill_processes_windows(exe_names: List[str], wait_sec: float = 0.6) -> bool:
+    if sys.platform != "win32":
+        return False
+    killed = False
+    for name in exe_names:
+        res = subprocess.run(
+            ["taskkill", "/F", "/T", "/IM", name],
+            capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if res.returncode == 0:
+            killed = True
+    if killed and wait_sec > 0:
+        time.sleep(wait_sec)
+    return killed
+
+
+def _copy_file_with_retry(src: Path, dst: Path, retries: int = 12, delay: float = 0.35):
+    old_path = dst.with_name(dst.name + ".old")
+    if old_path.exists():
+        try:
+            old_path.unlink()
+        except OSError:
+            pass
+
+    last_exc: Optional[Exception] = None
+    for attempt in range(retries):
+        try:
+            shutil.copy2(src, dst)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            if attempt >= 3 and dst.exists():
+                try:
+                    if old_path.exists():
+                        old_path.unlink()
+                except OSError:
+                    pass
+                try:
+                    dst.rename(old_path)
+                    shutil.copy2(src, dst)
+                    return
+                except OSError:
+                    pass
+            time.sleep(delay)
+    if last_exc is not None:
+        raise last_exc
+
+
+def _remove_path_with_retry(path: Path, retries: int = 8, delay: float = 0.4):
+    last_exc: Optional[Exception] = None
+    for _ in range(retries):
+        if not path.exists():
+            return
+        try:
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+            return
+        except (PermissionError, OSError) as exc:
+            last_exc = exc
+            time.sleep(delay)
+    if last_exc is not None:
+        raise last_exc
+
+
+def _rename_with_retry(src: Path, dst: Path, retries: int = 8, delay: float = 0.4):
+    last_exc: Optional[Exception] = None
+    for _ in range(retries):
+        try:
+            src.rename(dst)
+            return
+        except (PermissionError, OSError) as exc:
+            last_exc = exc
+            time.sleep(delay)
+    if last_exc is not None:
+        raise last_exc
+
+
+def _write_app_asar(out_file: Path, patcher_path: Path):
+    package_json_bytes = b'{\n\t"name": "discord",\n\t"main": "index.js"\n}'
+    index_js_bytes = f"require({json.dumps(str(patcher_path))})".encode("utf-8")
+
+    header = {
+        "files": {
+            "index.js": {"size": len(index_js_bytes), "offset": "0"},
+            "package.json": {"size": len(package_json_bytes), "offset": str(len(index_js_bytes))},
+        }
+    }
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    header_string_size = len(header_bytes)
+    data_size = 4
+    aligned_size = (header_string_size + data_size - 1) & ~(data_size - 1)
+    header_size = aligned_size + 8
+    header_object_size = aligned_size + data_size
+    pad = aligned_size - header_string_size
+    if pad > 0:
+        header_bytes += b"0" * pad
+
+    with open(out_file, "wb") as f:
+        f.write(struct.pack("<4I", data_size, header_size, header_object_size, header_string_size))
+        f.write(header_bytes)
+        f.write(index_js_bytes)
+        f.write(package_json_bytes)
+
+
+def _is_pulsedeck_app_asar(app_asar: Path) -> bool:
+    try:
+        if app_asar.is_dir():
+            idx = app_asar / "index.js"
+            return idx.exists() and "pulsedeck" in idx.read_text(encoding="utf-8", errors="ignore").lower()
+        if app_asar.is_file() and app_asar.stat().st_size < 65536:
+            return b"pulsedeck" in app_asar.read_bytes().lower()
+    except OSError:
+        pass
+    return False
+
+
 def _register_windows_uninstaller(install_dir: Path, companion_exe: Path, log: Callable[[str], None]):
     if sys.platform != "win32" or not getattr(sys, "frozen", False):
         return
@@ -113,7 +234,7 @@ def _register_windows_uninstaller(install_dir: Path, companion_exe: Path, log: C
         uninstaller_exe = install_dir / "PulseDeck-Uninstaller.exe"
         src_exe = Path(sys.executable).resolve()
         if src_exe != uninstaller_exe.resolve():
-            shutil.copy2(src_exe, uninstaller_exe)
+            _copy_file_with_retry(src_exe, uninstaller_exe)
 
         reg_path = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PulseDeck"
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, reg_path) as key:
@@ -133,11 +254,7 @@ def install_companion(add_firewall: bool, add_autostart: bool, log: Callable[[st
     log(f"Install dir: {install_dir}")
 
     if sys.platform == "win32":
-        subprocess.run(
-            ["taskkill", "/F", "/IM", "PulseDeck-Companion.exe"],
-            capture_output=True,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
+        _kill_processes_windows(["PulseDeck-Companion.exe"], wait_sec=0.8)
 
         bundled_exe = resource_path("PulseDeck-Companion.exe")
         if not bundled_exe.exists():
@@ -145,7 +262,7 @@ def install_companion(add_firewall: bool, add_autostart: bool, log: Callable[[st
 
         target_exe = install_dir / "PulseDeck-Companion.exe"
         if bundled_exe.exists():
-            shutil.copy2(bundled_exe, target_exe)
+            _copy_file_with_retry(bundled_exe, target_exe)
             log("Installed PulseDeck-Companion.exe.")
             launch_target = str(target_exe)
             launch_args = ""
@@ -302,27 +419,41 @@ def _patch_discord_with_dist(dist_dir: Path, log: Callable[[str], None]):
 
     patched_any = _configure_vesktop(dist_dir, log)
 
-    for res_dir in _find_discord_resource_dirs():
+    res_dirs = _find_discord_resource_dirs()
+    if res_dirs and sys.platform == "win32":
+        if _kill_processes_windows(["Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"], wait_sec=1.0):
+            log("Closed running Discord to apply Vencord patch.")
+
+    for res_dir in res_dirs:
         app_dir = res_dir / "app"
         app_asar = res_dir / "app.asar"
-        legacy_asar = res_dir / "_app.asar"
+        backup_asar = res_dir / "_app.asar"
         try:
-            # Repair legacy _app.asar if a previous build renamed app.asar
-            if legacy_asar.exists() and not app_asar.exists():
-                legacy_asar.rename(app_asar)
-                log(f"Restored _app.asar -> app.asar in {res_dir}")
+            # Remove any legacy resources/app/ loader left by older PulseDeck versions
+            legacy_idx = app_dir / "index.js"
+            if legacy_idx.exists():
+                content = legacy_idx.read_text(encoding="utf-8", errors="ignore")
+                if "pulsedeck" in content.lower():
+                    _remove_path_with_retry(app_dir)
+                    log(f"Cleaned up legacy resources/app in {res_dir}")
 
-            app_dir.mkdir(parents=True, exist_ok=True)
-            (app_dir / "package.json").write_text(
-                json.dumps({"name": "discord", "main": "index.js"}, indent=2),
-                encoding="utf-8",
-            )
-            patcher_posix = str(patcher_js).replace("\\", "/")
-            (app_dir / "index.js").write_text(
-                f'require("{patcher_posix}");\n',
-                encoding="utf-8",
-            )
-            log(f"Patched Discord: {res_dir}")
+            if backup_asar.exists():
+                if app_asar.exists():
+                    _remove_path_with_retry(app_asar)
+                _write_app_asar(app_asar, patcher_js)
+            else:
+                if not app_asar.exists() or not app_asar.is_file():
+                    log(f"Skipped {res_dir} (app.asar not found).")
+                    continue
+                _rename_with_retry(app_asar, backup_asar)
+                try:
+                    _write_app_asar(app_asar, patcher_js)
+                except Exception:
+                    if backup_asar.exists() and not app_asar.exists():
+                        _rename_with_retry(backup_asar, app_asar)
+                    raise
+
+            log(f"Patched Discord (app.asar): {res_dir}")
             patched_any = True
         except PermissionError:
             log(f"Skipped {res_dir} (permission denied — quit Discord or run as admin).")
@@ -332,7 +463,7 @@ def _patch_discord_with_dist(dist_dir: Path, log: Callable[[str], None]):
     if not patched_any:
         log(f"No Discord/Vesktop install found. Bundle saved at: {dist_dir}")
     else:
-        log("Restart Discord and enable 'PulseDeckBridge' in Vencord Plugins.")
+        log("Launch Discord and enable 'PulseDeckBridge' in Vencord Plugins.")
 
 
 def install_discord_prebuilt(install_dir: Path, log: Callable[[str], None]):
@@ -428,11 +559,7 @@ def uninstall_pulsedeck(log: Callable[[str], None]):
 
     # 1. Stop companion
     if sys.platform == "win32":
-        subprocess.run(
-            ["taskkill", "/F", "/IM", "PulseDeck-Companion.exe"],
-            capture_output=True,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
+        _kill_processes_windows(["PulseDeck-Companion.exe"], wait_sec=0.8)
         log("Stopped companion process.")
     else:
         subprocess.run(["systemctl", "--user", "disable", "--now", "pulsedeck-companion.service"], capture_output=True)
@@ -443,19 +570,37 @@ def uninstall_pulsedeck(log: Callable[[str], None]):
             log("Removed systemd service.")
 
     # 2. Unpatch Discord / Vesktop / BetterDiscord (PulseDeck entries only)
-    for res_dir in _find_discord_resource_dirs():
+    res_dirs = _find_discord_resource_dirs()
+    needs_discord_kill = False
+    for res_dir in res_dirs:
+        idx_file = res_dir / "app" / "index.js"
+        has_legacy_app = idx_file.exists() and "pulsedeck" in idx_file.read_text(encoding="utf-8", errors="ignore").lower()
+        if has_legacy_app or _is_pulsedeck_app_asar(res_dir / "app.asar"):
+            needs_discord_kill = True
+            break
+
+    if needs_discord_kill and sys.platform == "win32":
+        _kill_processes_windows(["Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"], wait_sec=1.0)
+
+    for res_dir in res_dirs:
         app_dir = res_dir / "app"
         idx_file = app_dir / "index.js"
-        legacy_asar = res_dir / "_app.asar"
+        backup_asar = res_dir / "_app.asar"
         app_asar = res_dir / "app.asar"
         try:
-            if legacy_asar.exists() and not app_asar.exists():
-                legacy_asar.rename(app_asar)
-                log(f"Restored app.asar in {res_dir}")
             if idx_file.exists():
                 content = idx_file.read_text(encoding="utf-8", errors="ignore")
-                if "PulseDeck" in content or "pulsedeck" in content.lower():
-                    shutil.rmtree(app_dir, ignore_errors=True)
+                if "pulsedeck" in content.lower():
+                    _remove_path_with_retry(app_dir)
+                    log(f"Removed legacy loader in {res_dir}")
+
+            if backup_asar.exists():
+                if not app_asar.exists():
+                    _rename_with_retry(backup_asar, app_asar)
+                    log(f"Restored app.asar in {res_dir}")
+                elif _is_pulsedeck_app_asar(app_asar):
+                    _remove_path_with_retry(app_asar)
+                    _rename_with_retry(backup_asar, app_asar)
                     log(f"Unpatched Discord: {res_dir}")
         except Exception as exc:
             log(f"Skipped Discord unpatch at {res_dir}: {exc}")
@@ -536,7 +681,333 @@ def launch_installed_companion(install_dir: Path, log: Callable[[str], None]):
                 log("Companion started.")
 
 
-def run_gui(start_uninstall: bool = False):
+def _run_gui_ctk(start_uninstall: bool = False):
+    import customtkinter as ctk
+    from tkinter import messagebox
+
+    ctk.set_appearance_mode("dark")
+    ctk.set_default_color_theme("dark-blue")
+
+    root = ctk.CTk(fg_color="#000000")
+    root.title("PulseDeck")
+    root.geometry("720x780")
+    root.minsize(660, 720)
+
+    ico_path = resource_path("assets/pulsedeck.ico")
+    png_path = resource_path("assets/pulsedeck.png")
+
+    def _apply_icon():
+        if sys.platform == "win32" and ico_path.exists():
+            try:
+                root.iconbitmap(str(ico_path))
+            except Exception:
+                pass
+        elif png_path.exists():
+            try:
+                import tkinter as tk
+                icon_img = tk.PhotoImage(file=str(png_path))
+                root.iconphoto(True, icon_img)
+            except Exception:
+                pass
+
+    _apply_icon()
+    root.after(250, _apply_icon)
+
+    hostname = socket.gethostname()
+    lan_ip = detect_lan_ip()
+    mac_addr = detect_mac(lan_ip)
+    pair_uri = build_pair_uri(hostname, lan_ip, DEFAULT_PORT, mac_addr)
+
+    # Header with PulseDeck Logo
+    header = ctk.CTkFrame(root, fg_color="transparent")
+    header.pack(fill="x", padx=22, pady=(18, 10))
+
+    if png_path.exists():
+        try:
+            from PIL import Image
+            logo_pil = Image.open(png_path).convert("RGBA")
+            logo_img = ctk.CTkImage(light_image=logo_pil, dark_image=logo_pil, size=(36, 36))
+            ctk.CTkLabel(header, image=logo_img, text="").pack(side="left", padx=(0, 10))
+        except Exception:
+            pass
+
+    ctk.CTkLabel(
+        header,
+        text="PulseDeck",
+        font=("Segoe UI", 22, "bold"),
+        text_color="#FFFFFF",
+    ).pack(side="left")
+
+    # Connection Card (Left: Info + Copy, Right: Pairing QR)
+    conn_card = ctk.CTkFrame(
+        root,
+        fg_color="#111214",
+        corner_radius=16,
+        border_width=1,
+        border_color="#1F2125",
+    )
+    conn_card.pack(fill="x", padx=22, pady=6)
+
+    conn_left = ctk.CTkFrame(conn_card, fg_color="transparent")
+    conn_left.pack(side="left", fill="both", expand=True, padx=16, pady=14)
+
+    ctk.CTkLabel(
+        conn_left,
+        text="PAIRING",
+        font=("Consolas", 11, "bold"),
+        text_color="#909296",
+    ).pack(anchor="w", pady=(0, 6))
+
+    ctk.CTkLabel(
+        conn_left,
+        text=f"Name:  {hostname}\nIP:    {lan_ip}:{DEFAULT_PORT}\nMAC:   {mac_addr}",
+        font=("Consolas", 12),
+        text_color="#FFFFFF",
+        justify="left",
+    ).pack(anchor="w")
+
+    def copy_info():
+        root.clipboard_clear()
+        root.clipboard_append(f"Name: {hostname}\nIP: {lan_ip}\nPort: {DEFAULT_PORT}\nMAC: {mac_addr}")
+        append_log("Copied connection details.")
+
+    ctk.CTkButton(
+        conn_left,
+        text="Copy Details",
+        command=copy_info,
+        corner_radius=10,
+        height=30,
+        width=110,
+        fg_color="#1E2024",
+        hover_color="#2C2F34",
+        text_color="#FFFFFF",
+        font=("Segoe UI", 12),
+    ).pack(anchor="w", pady=(10, 0))
+
+    # Inline Pairing QR Code inside rounded container
+    try:
+        import qrcode
+
+        qr = qrcode.QRCode(border=1, box_size=5)
+        qr.add_data(pair_uri)
+        qr.make(fit=True)
+        qr_pil = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+        qr_holder = ctk.CTkFrame(conn_card, fg_color="#FFFFFF", corner_radius=12)
+        qr_holder.pack(side="right", padx=(8, 16), pady=14)
+        qr_img = ctk.CTkImage(light_image=qr_pil, dark_image=qr_pil, size=(120, 120))
+        ctk.CTkLabel(qr_holder, image=qr_img, text="").pack(padx=6, pady=6)
+    except Exception:
+        pass
+
+    # Options Card
+    opts_card = ctk.CTkFrame(
+        root,
+        fg_color="#111214",
+        corner_radius=16,
+        border_width=1,
+        border_color="#1F2125",
+    )
+    opts_card.pack(fill="x", padx=22, pady=6)
+
+    opts_inner = ctk.CTkFrame(opts_card, fg_color="transparent")
+    opts_inner.pack(fill="x", padx=16, pady=12)
+
+    autostart_var = ctk.BooleanVar(value=True)
+    firewall_var = ctk.BooleanVar(value=(sys.platform == "win32"))
+
+    ctk.CTkCheckBox(
+        opts_inner,
+        text="Start at login",
+        variable=autostart_var,
+        corner_radius=6,
+        fg_color="#DA3E00",
+        hover_color="#B83400",
+        border_color="#3A3D45",
+        text_color="#FFFFFF",
+        font=("Segoe UI", 13),
+    ).pack(anchor="w", pady=2)
+
+    if sys.platform == "win32":
+        ctk.CTkCheckBox(
+            opts_inner,
+            text="Allow firewall (4242)",
+            variable=firewall_var,
+            corner_radius=6,
+            fg_color="#DA3E00",
+            hover_color="#B83400",
+            border_color="#3A3D45",
+            text_color="#FFFFFF",
+            font=("Segoe UI", 13),
+        ).pack(anchor="w", pady=(6, 2))
+
+    # Discord Card
+    disc_card = ctk.CTkFrame(
+        root,
+        fg_color="#111214",
+        corner_radius=16,
+        border_width=1,
+        border_color="#1F2125",
+    )
+    disc_card.pack(fill="x", padx=22, pady=6)
+
+    disc_inner = ctk.CTkFrame(disc_card, fg_color="transparent")
+    disc_inner.pack(fill="x", padx=16, pady=12)
+
+    ctk.CTkLabel(
+        disc_inner,
+        text="DISCORD",
+        font=("Consolas", 11, "bold"),
+        text_color="#909296",
+    ).pack(anchor="w", pady=(0, 6))
+
+    discord_mode = ctk.StringVar(value="prebuilt")
+    modes = [
+        ("prebuilt", "Vencord (Pre-built)"),
+        ("source", "Vencord (Build from source)"),
+        ("betterdiscord", "BetterDiscord"),
+        ("skip", "Skip"),
+    ]
+    for val, label in modes:
+        ctk.CTkRadioButton(
+            disc_inner,
+            text=label,
+            variable=discord_mode,
+            value=val,
+            fg_color="#DA3E00",
+            hover_color="#B83400",
+            border_color="#3A3D45",
+            text_color="#FFFFFF",
+            font=("Segoe UI", 13),
+        ).pack(anchor="w", pady=3)
+
+    # Bottom button bar packed BEFORE expanding log box so buttons never get clipped
+    btn_frame = ctk.CTkFrame(root, fg_color="transparent")
+    btn_frame.pack(side="bottom", fill="x", padx=22, pady=(8, 18))
+
+    install_btn = ctk.CTkButton(
+        btn_frame,
+        text="Install",
+        corner_radius=12,
+        height=40,
+        width=130,
+        fg_color="#DA3E00",
+        hover_color="#B83400",
+        text_color="#FFFFFF",
+        font=("Segoe UI", 13, "bold"),
+    )
+    install_btn.pack(side="left")
+
+    launch_btn = ctk.CTkButton(
+        btn_frame,
+        text="Launch",
+        corner_radius=12,
+        height=40,
+        width=110,
+        fg_color="#1E2024",
+        hover_color="#2C2F34",
+        text_color="#FFFFFF",
+        font=("Segoe UI", 13),
+        state="disabled",
+    )
+    launch_btn.pack(side="left", padx=(10, 0))
+
+    uninstall_btn = ctk.CTkButton(
+        btn_frame,
+        text="Uninstall",
+        corner_radius=12,
+        height=40,
+        width=110,
+        fg_color="#1E2024",
+        hover_color="#2C2F34",
+        text_color="#CCCCCC",
+        font=("Segoe UI", 13),
+    )
+    uninstall_btn.pack(side="right")
+
+    # Log box fills remaining space cleanly
+    log_box = ctk.CTkTextbox(
+        root,
+        corner_radius=14,
+        fg_color="#070708",
+        border_width=1,
+        border_color="#1A1C20",
+        text_color="#CCCCCC",
+        font=("Consolas", 11),
+    )
+    log_box.pack(fill="both", expand=True, padx=22, pady=(6, 4))
+
+    def append_log(msg: str):
+        root.after(0, lambda: (log_box.insert("end", msg + "\n"), log_box.see("end")))
+
+    installed_dir_holder: List[Path] = []
+
+    def set_busy(busy: bool):
+        state = "disabled" if busy else "normal"
+        root.after(0, lambda: (
+            install_btn.configure(state=state),
+            uninstall_btn.configure(state=state),
+        ))
+
+    def do_install():
+        set_busy(True)
+        launch_btn.configure(state="disabled")
+
+        def worker():
+            try:
+                inst_dir = install_companion(firewall_var.get(), autostart_var.get(), append_log)
+                installed_dir_holder.clear()
+                installed_dir_holder.append(inst_dir)
+
+                mode = discord_mode.get()
+                if mode == "prebuilt":
+                    install_discord_prebuilt(inst_dir, append_log)
+                elif mode == "source":
+                    install_discord_from_source(inst_dir, append_log)
+                elif mode == "betterdiscord":
+                    install_betterdiscord_plugin(append_log)
+                else:
+                    append_log("Skipped Discord.")
+
+                append_log("\n=== Done! Scan the QR code above in PulseDeck Settings. ===")
+                root.after(0, lambda: launch_btn.configure(state="normal"))
+            except Exception as exc:
+                append_log(f"\n[ERROR] {exc}")
+            finally:
+                set_busy(False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def do_launch():
+        if installed_dir_holder:
+            launch_installed_companion(installed_dir_holder[0], append_log)
+
+    def do_uninstall():
+        if not messagebox.askyesno("Uninstall PulseDeck", "Remove PulseDeck Companion, autostart, firewall rule, and Discord patch?"):
+            return
+        set_busy(True)
+        launch_btn.configure(state="disabled")
+
+        def worker():
+            try:
+                uninstall_pulsedeck(append_log)
+            except Exception as exc:
+                append_log(f"\n[ERROR] {exc}")
+            finally:
+                set_busy(False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    install_btn.configure(command=do_install)
+    launch_btn.configure(command=do_launch)
+    uninstall_btn.configure(command=do_uninstall)
+
+    if start_uninstall:
+        root.after(150, do_uninstall)
+
+    root.mainloop()
+
+
+def _run_gui_tk(start_uninstall: bool = False):
     import tkinter as tk
     from tkinter import messagebox, scrolledtext
 
@@ -842,6 +1313,15 @@ def run_gui(start_uninstall: bool = False):
         root.after(150, do_uninstall)
 
     root.mainloop()
+
+
+def run_gui(start_uninstall: bool = False):
+    try:
+        import customtkinter  # noqa: F401
+    except ImportError:
+        _run_gui_tk(start_uninstall=start_uninstall)
+        return
+    _run_gui_ctk(start_uninstall=start_uninstall)
 
 
 def run_cli(start_uninstall: bool = False):
