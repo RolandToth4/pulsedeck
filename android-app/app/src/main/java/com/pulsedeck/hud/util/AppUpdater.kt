@@ -3,12 +3,17 @@ package com.pulsedeck.hud.util
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.core.content.FileProvider
 import com.google.gson.Gson
 import com.google.gson.annotations.SerializedName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
 
 data class UpdateInfo(
@@ -39,7 +44,7 @@ object AppUpdater {
     private val gson = Gson()
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -120,15 +125,119 @@ object AppUpdater {
         }
 
         val targetUrl = info?.downloadUrl ?: DIRECT_APK_URL
+        val label = info?.releaseName ?: "latest"
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !context.packageManager.canRequestPackageInstalls()
+        ) {
+            withContext(Dispatchers.Main) {
+                onProgress("Allow 'Install unknown apps', then tap Update again.")
+                try {
+                    val permIntent = Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:${context.packageName}")
+                    ).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(permIntent)
+                } catch (e: Exception) {
+                    onProgress("Enable unknown app installs in Settings (${e.message ?: "error"})")
+                }
+            }
+            return
+        }
+
+        val apkFile = withContext(Dispatchers.IO) {
+            try {
+                val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
+                val finalApk = File(updatesDir, "PulseDeck.apk")
+                val tmpApk = File(updatesDir, "PulseDeck.apk.tmp")
+                if (tmpApk.exists()) tmpApk.delete()
+
+                val req = Request.Builder()
+                    .url(targetUrl)
+                    .header("User-Agent", "PulseDeck-Updater")
+                    .build()
+
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        withContext(Dispatchers.Main) {
+                            onProgress("Download failed (HTTP ${resp.code})")
+                        }
+                        return@withContext null
+                    }
+                    val body = resp.body ?: run {
+                        withContext(Dispatchers.Main) {
+                            onProgress("Download failed (empty body)")
+                        }
+                        return@withContext null
+                    }
+                    val totalBytes = body.contentLength()
+                    var downloaded = 0L
+                    var lastPct = -1
+                    var lastUiUpdateMs = 0L
+
+                    body.byteStream().use { input ->
+                        FileOutputStream(tmpApk).use { output ->
+                            val buf = ByteArray(16 * 1024)
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read == -1) break
+                                output.write(buf, 0, read)
+                                downloaded += read
+
+                                val nowMs = System.currentTimeMillis()
+                                if (totalBytes > 0) {
+                                    val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                                    if ((pct - lastPct >= 5 || pct == 100) && (nowMs - lastUiUpdateMs >= 250L || pct == 100)) {
+                                        lastPct = pct
+                                        lastUiUpdateMs = nowMs
+                                        withContext(Dispatchers.Main) {
+                                            onProgress("Downloading $label ($pct%)")
+                                        }
+                                    }
+                                } else if (nowMs - lastUiUpdateMs >= 400L) {
+                                    lastUiUpdateMs = nowMs
+                                    val mb = downloaded / (1024.0 * 1024.0)
+                                    withContext(Dispatchers.Main) {
+                                        onProgress(String.format("Downloading %s (%.1f MB)", label, mb))
+                                    }
+                                }
+                            }
+                            output.flush()
+                        }
+                    }
+
+                    if (finalApk.exists()) finalApk.delete()
+                    if (!tmpApk.renameTo(finalApk)) {
+                        tmpApk.copyTo(finalApk, overwrite = true)
+                        tmpApk.delete()
+                    }
+                    finalApk
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    onProgress("Update error: ${e.message ?: e.javaClass.simpleName}")
+                }
+                null
+            }
+        } ?: return
+
         withContext(Dispatchers.Main) {
             try {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val apkUri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    apkFile
+                )
+                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(apkUri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                context.startActivity(intent)
-                onProgress("Opening ${info?.releaseName ?: "latest APK"} in browser.")
+                context.startActivity(installIntent)
+                onProgress("Ready to install $label")
             } catch (e: Exception) {
-                onProgress("Update error: ${e.message ?: e.javaClass.simpleName}")
+                onProgress("Install prompt error: ${e.message ?: e.javaClass.simpleName}")
             }
         }
     }

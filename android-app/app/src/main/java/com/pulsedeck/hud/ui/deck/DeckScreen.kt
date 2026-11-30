@@ -1,18 +1,26 @@
 package com.pulsedeck.hud.ui.deck
 
+import android.graphics.BitmapFactory
+import android.util.Base64
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,12 +28,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -42,9 +52,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pulsedeck.hud.data.model.DiscordData
@@ -65,8 +78,14 @@ import com.pulsedeck.hud.ui.deck.tabs.PcTelemetryTab
 import com.pulsedeck.hud.ui.theme.DefaultPulseAccent
 import com.pulsedeck.hud.ui.theme.TextActiveDim
 import com.pulsedeck.hud.ui.theme.TextActiveHigh
+import com.pulsedeck.hud.ui.theme.TextPassiveDim
+import com.pulsedeck.hud.ui.theme.TextPassiveHigh
 import com.pulsedeck.hud.util.WakeOnLan
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 sealed interface DeckPage {
     val key: String
@@ -97,6 +116,9 @@ fun DeckScreen(
     accentColor: Color = DefaultPulseAccent,
     fontFamily: FontFamily = FontFamily.SansSerif,
     clockStyle: String = "digital",
+    showTopBarClock: Boolean = true,
+    showTopBarDate: Boolean = true,
+    showPassiveMediaPill: Boolean = true,
     onOpenGateway: () -> Unit,
     onMediaCommand: (hostId: String, command: String, value: Any?) -> Unit,
     onDiscordCommand: (hostId: String, command: String, soundId: String?, guildId: String?) -> Unit,
@@ -195,6 +217,51 @@ fun DeckScreen(
     val pingMetrics = remember(primaryHostLatency) {
         PingMetrics(pcLatencyMs = primaryHostLatency)
     }
+
+    var nowDate by remember { mutableStateOf(Date()) }
+    LaunchedEffect(showTopBarClock, showTopBarDate) {
+        if (showTopBarClock || showTopBarDate) {
+            while (true) {
+                nowDate = Date()
+                delay(1000L)
+            }
+        }
+    }
+
+    val isOffClock = currentPageObj !is DeckPage.Clock
+    val showMiniClock = isOffClock && (showTopBarClock || showTopBarDate)
+    val miniTimeText = if (showTopBarClock) {
+        SimpleDateFormat("HH:mm", Locale.getDefault()).format(nowDate)
+    } else {
+        null
+    }
+    val miniDateText = if (showTopBarDate) {
+        SimpleDateFormat("EEE, MMM d", Locale.getDefault()).format(nowDate)
+    } else {
+        null
+    }
+
+    val playingMediaHostPair: Pair<String, HostRuntimeState>? = remember(expandedHostId, hostProfiles, hostStates) {
+        val focused = expandedHostId?.let { id ->
+            val st = hostStates[id]
+            if (isHostActivelyPlaying(st) && st != null) id to st else null
+        }
+        focused ?: hostProfiles.firstNotNullOfOrNull { profile ->
+            val st = hostStates[profile.id]
+            if (isHostActivelyPlaying(st) && st != null) profile.id to st else null
+        }
+    }
+
+    var lastPlayingMediaPair by remember { mutableStateOf<Pair<String, HostRuntimeState>?>(null) }
+    LaunchedEffect(playingMediaHostPair) {
+        if (playingMediaHostPair != null) {
+            lastPlayingMediaPair = playingMediaHostPair
+        }
+    }
+    val showMediaPill = showPassiveMediaPill &&
+        isPassive &&
+        currentPageObj !is DeckPage.PcMedia &&
+        playingMediaHostPair != null
 
     fun scrollToPage(target: DeckPage) {
         val idx = pages.indexOf(target)
@@ -387,6 +454,19 @@ fun DeckScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.padding(start = 12.dp)
                     ) {
+                        AnimatedVisibility(
+                            visible = showMiniClock,
+                            enter = fadeIn(tween(350)) + slideInVertically(tween(350)) { it },
+                            exit = fadeOut(tween(250)) + slideOutVertically(tween(250)) { it }
+                        ) {
+                            TopBarClockStatus(
+                                timeText = miniTimeText,
+                                dateText = miniDateText,
+                                isPassive = false,
+                                fontFamily = fontFamily
+                            )
+                        }
+
                         val activeOs = if (focusedOrPlayingState?.isConnected == true) {
                             focusedOrPlayingState.telemetry.os
                         } else {
@@ -417,6 +497,172 @@ fun DeckScreen(
                         }
                     }
                 }
+            }
+
+            AnimatedVisibility(
+                visible = isPassive && showMiniClock,
+                enter = fadeIn(tween(350)) + slideInVertically(tween(350)) { it },
+                exit = fadeOut(tween(250)) + slideOutVertically(tween(250)) { it },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 8.dp)
+            ) {
+                TopBarClockStatus(
+                    timeText = miniTimeText,
+                    dateText = miniDateText,
+                    isPassive = true,
+                    fontFamily = fontFamily
+                )
+            }
+
+            AnimatedVisibility(
+                visible = showMediaPill,
+                enter = fadeIn(tween(400)) + slideInVertically(tween(400)) { it / 2 },
+                exit = fadeOut(tween(300)) + slideOutVertically(tween(300)) { it / 2 },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 12.dp)
+            ) {
+                val pillTarget = playingMediaHostPair ?: lastPlayingMediaPair
+                if (pillTarget != null) {
+                    val (mediaHostId, mediaState) = pillTarget
+                    PassiveMediaNowBar(
+                        media = mediaState.telemetry.media,
+                        albumArtBase64 = mediaState.albumArtBase64,
+                        fontFamily = fontFamily,
+                        onClick = { scrollToPage(DeckPage.PcMedia(mediaHostId)) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun isHostActivelyPlaying(state: HostRuntimeState?): Boolean {
+    if (state == null || !state.isConnected) return false
+    val media = state.telemetry.media
+    return media.status.equals("Playing", ignoreCase = true) &&
+        (media.active || media.title.isNotBlank())
+}
+
+@Composable
+private fun TopBarClockStatus(
+    timeText: String?,
+    dateText: String?,
+    isPassive: Boolean,
+    fontFamily: FontFamily
+) {
+    if (timeText == null && dateText == null) return
+    val timeColor = if (isPassive) TextPassiveHigh else TextActiveHigh
+    val dateColor = if (isPassive) TextPassiveDim else TextActiveDim
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        if (timeText != null) {
+            Text(
+                text = timeText,
+                color = timeColor,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = fontFamily
+            )
+        }
+        if (timeText != null && dateText != null) {
+            Text(
+                text = "·",
+                color = dateColor,
+                fontSize = 12.sp,
+                fontFamily = fontFamily
+            )
+        }
+        if (dateText != null) {
+            Text(
+                text = dateText,
+                color = dateColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                fontFamily = fontFamily
+            )
+        }
+    }
+}
+
+@Composable
+private fun PassiveMediaNowBar(
+    media: MediaData,
+    albumArtBase64: String?,
+    fontFamily: FontFamily,
+    onClick: () -> Unit
+) {
+    val albumArtBitmap = remember(albumArtBase64) {
+        if (!albumArtBase64.isNullOrEmpty()) {
+            try {
+                val bytes = Base64.decode(albumArtBase64, Base64.DEFAULT)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            } catch (_: Exception) {
+                null
+            }
+        } else {
+            null
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .widthIn(max = 280.dp)
+            .clip(RoundedCornerShape(50))
+            .background(Color(0xFF0A0A0A))
+            .border(1.dp, Color(0xFF1F1F1F), RoundedCornerShape(50))
+            .clickable(onClick = onClick)
+            .padding(start = 6.dp, end = 14.dp, top = 5.dp, bottom = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(26.dp)
+                .clip(CircleShape)
+                .background(Color(0xFF141416)),
+            contentAlignment = Alignment.Center
+        ) {
+            if (albumArtBitmap != null) {
+                Image(
+                    bitmap = albumArtBitmap,
+                    contentDescription = "Playing media cover",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Default.MusicNote,
+                    contentDescription = null,
+                    tint = TextPassiveDim,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.Center) {
+            Text(
+                text = media.title.ifBlank { media.source.ifBlank { "Playing" } },
+                color = TextPassiveHigh,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = fontFamily,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (media.artist.isNotBlank()) {
+                Text(
+                    text = media.artist,
+                    color = TextPassiveDim,
+                    fontSize = 9.5.sp,
+                    fontFamily = fontFamily,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }

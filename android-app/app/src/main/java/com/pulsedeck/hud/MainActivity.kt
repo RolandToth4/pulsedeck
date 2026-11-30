@@ -182,6 +182,9 @@ fun PulseDeckRoot(
     var accentColor by remember { mutableStateOf(prefs.getParsedAccentColor()) }
     var fontChoice by remember { mutableStateOf(prefs.fontFamilyChoice) }
     var clockStyle by remember { mutableStateOf(prefs.clockStyle) }
+    var showTopBarClock by remember { mutableStateOf(prefs.showTopBarClock) }
+    var showTopBarDate by remember { mutableStateOf(prefs.showTopBarDate) }
+    var showPassiveMediaPill by remember { mutableStateOf(prefs.showPassiveMediaPill) }
 
     val fontFamily = remember(fontChoice) {
         when (fontChoice.lowercase()) {
@@ -259,6 +262,9 @@ fun PulseDeckRoot(
                                 accentColor = prefs.getParsedAccentColor()
                                 fontChoice = prefs.fontFamilyChoice
                                 clockStyle = prefs.clockStyle
+                                showTopBarClock = prefs.showTopBarClock
+                                showTopBarDate = prefs.showTopBarDate
+                                showPassiveMediaPill = prefs.showPassiveMediaPill
                                 oledEngine.activeCooldownSec = prefs.activeCooldownSec
                                 oledEngine.driftIntervalSec = prefs.oledDriftIntervalSec
                                 oledEngine.driftRadiusPx = prefs.oledDriftRadiusPx
@@ -275,6 +281,9 @@ fun PulseDeckRoot(
                             accentColor = accentColor,
                             fontFamily = fontFamily,
                             clockStyle = clockStyle,
+                            showTopBarClock = showTopBarClock,
+                            showTopBarDate = showTopBarDate,
+                            showPassiveMediaPill = showPassiveMediaPill,
                             onOpenGateway = { showGateway = true },
                             onMediaCommand = { hostId, cmd, valArg ->
                                 activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

@@ -156,6 +156,9 @@ fun GatewayScreen(
     var noConnectionTimeout by remember { mutableIntStateOf(prefs.noConnectionTimeoutMin) }
     var fontChoice by remember { mutableStateOf(prefs.fontFamilyChoice) }
     var clockStyle by remember { mutableStateOf(prefs.clockStyle) }
+    var showTopBarClock by remember { mutableStateOf(prefs.showTopBarClock) }
+    var showTopBarDate by remember { mutableStateOf(prefs.showTopBarDate) }
+    var showPassiveMediaPill by remember { mutableStateOf(prefs.showPassiveMediaPill) }
 
     var oledDriftEnabled by remember { mutableStateOf(prefs.oledDriftEnabled) }
     val driftInterval by remember { mutableIntStateOf(prefs.oledDriftIntervalSec) }
@@ -344,6 +347,60 @@ fun GatewayScreen(
                         )
                     }
                 }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = "Status Bar Time", color = TextActiveHigh, fontSize = 14.sp)
+                    Text(text = "Show hour & minute in top bar off Clock page", color = TextActiveDim, fontSize = 11.sp)
+                }
+                Switch(
+                    checked = showTopBarClock,
+                    onCheckedChange = { showTopBarClock = it },
+                    colors = SwitchDefaults.colors(checkedThumbColor = currentAccentColor)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = "Status Bar Date", color = TextActiveHigh, fontSize = 14.sp)
+                    Text(text = "Show date in top bar off Clock page", color = TextActiveDim, fontSize = 11.sp)
+                }
+                Switch(
+                    checked = showTopBarDate,
+                    onCheckedChange = { showTopBarDate = it },
+                    colors = SwitchDefaults.colors(checkedThumbColor = currentAccentColor)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = "Passive Media Pill", color = TextActiveHigh, fontSize = 14.sp)
+                    Text(text = "Show Now Bar bubble at bottom in Passive mode", color = TextActiveDim, fontSize = 11.sp)
+                }
+                Switch(
+                    checked = showPassiveMediaPill,
+                    onCheckedChange = { showPassiveMediaPill = it },
+                    colors = SwitchDefaults.colors(checkedThumbColor = currentAccentColor)
+                )
             }
         }
 
@@ -634,7 +691,7 @@ fun GatewayScreen(
                         fontWeight = FontWeight.Medium
                     )
                     Text(
-                        text = updateStatus ?: "Opens latest release APK in browser",
+                        text = updateStatus ?: "Downloads & installs latest release in-app",
                         color = TextActiveDim,
                         fontSize = 11.sp
                     )
@@ -663,7 +720,7 @@ fun GatewayScreen(
                     shape = RoundedCornerShape(14.dp)
                 ) {
                     Text(
-                        text = if (isUpdating) "Checking..." else "Update App",
+                        text = if (isUpdating) "Updating..." else "Update App",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -724,6 +781,9 @@ fun GatewayScreen(
                 prefs.activeCooldownSec = activeCooldown
                 prefs.fontFamilyChoice = fontChoice
                 prefs.clockStyle = clockStyle
+                prefs.showTopBarClock = showTopBarClock
+                prefs.showTopBarDate = showTopBarDate
+                prefs.showPassiveMediaPill = showPassiveMediaPill
                 prefs.oledDriftEnabled = oledDriftEnabled
                 prefs.oledDriftIntervalSec = driftInterval
                 prefs.oledDriftRadiusPx = driftRadius

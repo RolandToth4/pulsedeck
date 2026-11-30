@@ -59,6 +59,18 @@ class PulseDeckPreferences(context: Context) {
         get() = prefs.getString("clock_style", "digital") ?: "digital"
         set(value) = prefs.edit().putString("clock_style", value).apply()
 
+    var showTopBarClock: Boolean
+        get() = prefs.getBoolean("show_top_bar_clock", true)
+        set(value) = prefs.edit().putBoolean("show_top_bar_clock", value).apply()
+
+    var showTopBarDate: Boolean
+        get() = prefs.getBoolean("show_top_bar_date", true)
+        set(value) = prefs.edit().putBoolean("show_top_bar_date", value).apply()
+
+    var showPassiveMediaPill: Boolean
+        get() = prefs.getBoolean("show_passive_media_pill", true)
+        set(value) = prefs.edit().putBoolean("show_passive_media_pill", value).apply()
+
     var oledDriftEnabled: Boolean
         get() = prefs.getBoolean("oled_drift_enabled", true)
         set(value) = prefs.edit().putBoolean("oled_drift_enabled", value).apply()
