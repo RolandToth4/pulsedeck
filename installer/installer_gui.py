@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 PREBUILT_VENCORD_URL = (
-    "https://github.com/RolandToth4/pulsedeck/releases/download/latest/vencord-pulsedeck-dist.zip"
+    "https://github.com/RolandToth4/pulsedeck/releases/latest/download/vencord-pulsedeck-dist.zip"
 )
 VENCORD_REPO_URL = "https://github.com/Vendicated/Vencord.git"
 DEFAULT_PORT = 4242

@@ -106,17 +106,24 @@ fun DeckScreen(
     val isPassive = oledMode == OledMode.PASSIVE
     val ambientColor by oledEngine.ambientColor.collectAsState()
 
+    val mediaFlags = hostProfiles.map { profile ->
+        profile.id to hasActiveMedia(hostStates[profile.id])
+    }
     val discordFlags = hostProfiles.map { profile ->
-        profile.id to (hostStates[profile.id]?.telemetry?.discord?.connected == true)
+        profile.id to (hostStates[profile.id]?.isConnected == true &&
+            hostStates[profile.id]?.telemetry?.discord?.connected == true)
     }
 
-    val pages = remember(hostProfiles, discordFlags) {
+    val pages = remember(hostProfiles, mediaFlags, discordFlags) {
         buildList {
             add(DeckPage.Clock)
             for (profile in hostProfiles) {
+                val state = hostStates[profile.id]
                 add(DeckPage.PcTelemetryPage(profile.id))
-                add(DeckPage.PcMedia(profile.id))
-                if (hostStates[profile.id]?.telemetry?.discord?.connected == true) {
+                if (hasActiveMedia(state)) {
+                    add(DeckPage.PcMedia(profile.id))
+                }
+                if (state?.isConnected == true && state.telemetry.discord.connected) {
                     add(DeckPage.PcDiscord(profile.id))
                 }
             }
@@ -138,10 +145,16 @@ fun DeckScreen(
         val exactIdx = pages.indexOf(trackedPage)
         if (exactIdx >= 0 && exactIdx != pagerState.currentPage) {
             pagerState.scrollToPage(exactIdx)
-        } else if (exactIdx < 0 && trackedPage is DeckPage.PcDiscord) {
-            val hostId = (trackedPage as DeckPage.PcDiscord).hostId
-            val fallbackIdx = pages.indexOf(DeckPage.PcTelemetryPage(hostId)).coerceAtLeast(0)
-            pagerState.scrollToPage(fallbackIdx)
+        } else if (exactIdx < 0) {
+            val hostId = when (val p = trackedPage) {
+                is DeckPage.PcMedia -> p.hostId
+                is DeckPage.PcDiscord -> p.hostId
+                else -> null
+            }
+            if (hostId != null) {
+                val fallbackIdx = pages.indexOf(DeckPage.PcTelemetryPage(hostId)).coerceAtLeast(0)
+                pagerState.scrollToPage(fallbackIdx)
+            }
         }
     }
 
@@ -279,7 +292,9 @@ fun DeckScreen(
                             accentColor = accentColor,
                             fontFamily = fontFamily,
                             onDiscordCommand = { cmd, soundId, guildId ->
-                                oledEngine.onUserInteraction()
+                                if (!isPassive) {
+                                    oledEngine.onUserInteraction()
+                                }
                                 onDiscordCommand(page.hostId, cmd, soundId, guildId)
                             }
                         )
@@ -316,13 +331,16 @@ fun DeckScreen(
 
                         hostProfiles.forEach { profile ->
                             val isExpanded = expandedHostId == profile.id
-                            val hasDiscord = hostStates[profile.id]?.telemetry?.discord?.connected == true
+                            val state = hostStates[profile.id]
+                            val hasMedia = hasActiveMedia(state)
+                            val hasDiscord = state?.isConnected == true && state.telemetry.discord.connected
+                            val showSubmenu = isExpanded && (hasMedia || hasDiscord)
 
                             Row(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(if (isExpanded) Color(0x24FFFFFF) else Color.Transparent)
-                                    .padding(horizontal = if (isExpanded) 10.dp else 2.dp, vertical = 2.dp),
+                                    .background(if (showSubmenu) Color(0x24FFFFFF) else Color.Transparent)
+                                    .padding(horizontal = if (showSubmenu) 10.dp else 2.dp, vertical = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 NavTabText(
@@ -333,7 +351,7 @@ fun DeckScreen(
                                 )
 
                                 AnimatedVisibility(
-                                    visible = isExpanded,
+                                    visible = showSubmenu,
                                     enter = fadeIn() + expandHorizontally(),
                                     exit = fadeOut() + shrinkHorizontally()
                                 ) {
@@ -342,12 +360,14 @@ fun DeckScreen(
                                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        NavTabText(
-                                            label = "Media",
-                                            selected = currentPageObj == DeckPage.PcMedia(profile.id),
-                                            fontFamily = fontFamily,
-                                            onClick = { scrollToPage(DeckPage.PcMedia(profile.id)) }
-                                        )
+                                        if (hasMedia) {
+                                            NavTabText(
+                                                label = "Media",
+                                                selected = currentPageObj == DeckPage.PcMedia(profile.id),
+                                                fontFamily = fontFamily,
+                                                onClick = { scrollToPage(DeckPage.PcMedia(profile.id)) }
+                                            )
+                                        }
                                         if (hasDiscord) {
                                             NavTabText(
                                                 label = "Discord",
@@ -400,6 +420,14 @@ fun DeckScreen(
             }
         }
     }
+}
+
+private fun hasActiveMedia(state: HostRuntimeState?): Boolean {
+    if (state == null || !state.isConnected) return false
+    val media = state.telemetry.media
+    val isActiveStatus = media.status.equals("Playing", ignoreCase = true) ||
+        media.status.equals("Paused", ignoreCase = true)
+    return isActiveStatus && (media.active || media.title.isNotBlank())
 }
 
 @Composable

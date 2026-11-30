@@ -177,10 +177,11 @@ jobs:
           cp discord-plugins/betterdiscord/PulseDeckBridge.plugin.js release-assets/PulseDeckBridge.plugin.js
           ls -lh release-assets
 
-      - name: Publish Latest Release
+      - name: Publish Versioned Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest
-          name: "PulseDeck Latest (Build #${{ github.run_number }})"
+          tag_name: v1.0.${{ github.run_number }}
+          name: "PulseDeck v1.0.${{ github.run_number }}"
+          generate_release_notes: true
           make_latest: true
           files: release-assets/*

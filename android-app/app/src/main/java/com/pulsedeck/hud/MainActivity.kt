@@ -283,7 +283,9 @@ fun PulseDeckRoot(
                             },
                             onDiscordCommand = { hostId, cmd, soundId, guildId ->
                                 activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                                oledEngine.onUserInteraction()
+                                if (oledEngine.mode.value != OledMode.PASSIVE) {
+                                    oledEngine.onUserInteraction()
+                                }
                                 hostManager.sendDiscordCommand(hostId, cmd, soundId, guildId)
                             },
                             onTriggerWol = { hostId ->

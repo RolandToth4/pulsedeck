@@ -31,12 +31,10 @@ private data class GitHubAsset(
 )
 
 object AppUpdater {
-    private const val RELEASE_TAG_API =
-        "https://api.github.com/repos/RolandToth4/pulsedeck/releases/tags/latest"
     private const val RELEASE_LATEST_API =
         "https://api.github.com/repos/RolandToth4/pulsedeck/releases/latest"
     private const val DIRECT_APK_URL =
-        "https://github.com/RolandToth4/pulsedeck/releases/download/latest/PulseDeck.apk"
+        "https://github.com/RolandToth4/pulsedeck/releases/latest/download/PulseDeck.apk"
 
     private val gson = Gson()
     private val client = OkHttpClient.Builder()
@@ -46,23 +44,40 @@ object AppUpdater {
         .followSslRedirects(true)
         .build()
 
-    suspend fun checkForUpdate(currentVersionName: String): UpdateInfo? = withContext(Dispatchers.IO) {
-        val release = fetchRelease(RELEASE_TAG_API) ?: fetchRelease(RELEASE_LATEST_API)
-        if (release != null) {
-            val apkAsset = release.assets.firstOrNull { it.name.equals("PulseDeck.apk", ignoreCase = true) }
-                ?: release.assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
-            val url = apkAsset?.browserDownloadUrl?.takeIf { it.isNotBlank() } ?: DIRECT_APK_URL
-            val displayName = release.name.ifBlank { release.tagName.ifBlank { "latest" } }
-            val isNewer = !displayName.contains(currentVersionName, ignoreCase = true)
-            UpdateInfo(
-                releaseName = displayName,
-                publishedAt = release.publishedAt,
-                downloadUrl = url,
-                hasNewerBuild = isNewer
-            )
-        } else {
-            null
+    private fun parseVersionSegments(raw: String): List<Int> {
+        val cleaned = raw.trim().removePrefix("v").removePrefix("V")
+        return cleaned.split(".", "-", "+")
+            .mapNotNull { it.takeWhile(Char::isDigit).toIntOrNull() }
+    }
+
+    private fun isVersionNewer(remoteTag: String, localVersion: String): Boolean {
+        val remote = parseVersionSegments(remoteTag)
+        val local = parseVersionSegments(localVersion)
+        if (remote.isEmpty()) return true
+        val maxLen = maxOf(remote.size, local.size)
+        for (i in 0 until maxLen) {
+            val r = remote.getOrElse(i) { 0 }
+            val l = local.getOrElse(i) { 0 }
+            if (r > l) return true
+            if (r < l) return false
         }
+        return false
+    }
+
+    suspend fun checkForUpdate(currentVersionName: String): UpdateInfo? = withContext(Dispatchers.IO) {
+        val release = fetchRelease(RELEASE_LATEST_API) ?: return@withContext null
+        val apkAsset = release.assets.firstOrNull { it.name.equals("PulseDeck.apk", ignoreCase = true) }
+            ?: release.assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
+        val url = apkAsset?.browserDownloadUrl?.takeIf { it.isNotBlank() } ?: DIRECT_APK_URL
+        val displayName = release.tagName.ifBlank { release.name.ifBlank { "latest" } }
+        val versionRef = release.tagName.ifBlank { release.name }
+        val isNewer = isVersionNewer(versionRef, currentVersionName)
+        UpdateInfo(
+            releaseName = displayName,
+            publishedAt = release.publishedAt,
+            downloadUrl = url,
+            hasNewerBuild = isNewer
+        )
     }
 
     private fun fetchRelease(apiUrl: String): GitHubRelease? {
@@ -97,15 +112,21 @@ object AppUpdater {
         }
 
         val info = checkForUpdate(currentVersion)
-        val targetUrl = info?.downloadUrl ?: DIRECT_APK_URL
+        if (info != null && !info.hasNewerBuild) {
+            withContext(Dispatchers.Main) {
+                onProgress("Up to date (${info.releaseName})")
+            }
+            return
+        }
 
+        val targetUrl = info?.downloadUrl ?: DIRECT_APK_URL
         withContext(Dispatchers.Main) {
             try {
                 val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 context.startActivity(intent)
-                onProgress("Opened APK download in browser.")
+                onProgress("Opening ${info?.releaseName ?: "latest APK"} in browser.")
             } catch (e: Exception) {
                 onProgress("Update error: ${e.message ?: e.javaClass.simpleName}")
             }
