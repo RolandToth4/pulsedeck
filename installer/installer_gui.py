@@ -6,6 +6,7 @@ displays connection info + pairing QR code, and configures Discord (Vencord / Be
 
 import json
 import os
+import re
 import shutil
 import socket
 import struct
@@ -248,6 +249,115 @@ def _register_windows_uninstaller(install_dir: Path, companion_exe: Path, log: C
         log(f"Note: Could not register uninstaller ({exc}).")
 
 
+def _configure_linux_firewall(log: Callable[[str], None]):
+    ufw_bin = shutil.which("ufw")
+    if ufw_bin:
+        ufw_active = subprocess.run(
+            ["systemctl", "is-active", "--quiet", "ufw"],
+            capture_output=True,
+        ).returncode == 0
+        if not ufw_active:
+            try:
+                conf = Path("/etc/ufw/ufw.conf").read_text(encoding="utf-8", errors="ignore")
+                ufw_active = "ENABLED=yes" in conf
+            except OSError:
+                pass
+
+        if ufw_active:
+            for rules_file in (Path("/etc/ufw/user.rules"), Path("/etc/ufw/user6.rules")):
+                try:
+                    if "--dport 4242" in rules_file.read_text(encoding="utf-8", errors="ignore"):
+                        log("Firewall rule already present (UFW TCP 4242).")
+                        return
+                except OSError:
+                    pass
+
+            has_gui = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+            pkexec_bin = shutil.which("pkexec")
+            sudo_bin = shutil.which("sudo")
+
+            res = None
+            if pkexec_bin and has_gui:
+                res = subprocess.run([pkexec_bin, ufw_bin, "allow", f"{DEFAULT_PORT}/tcp"], capture_output=True, text=True)
+            elif sudo_bin and sys.stdin.isatty():
+                res = subprocess.run([sudo_bin, ufw_bin, "allow", f"{DEFAULT_PORT}/tcp"])
+
+            if res is not None and res.returncode == 0:
+                log("Firewall rule added (UFW TCP 4242).")
+            else:
+                log(f"Firewall rule skipped — run: sudo ufw allow {DEFAULT_PORT}/tcp")
+            return
+
+    fw_bin = shutil.which("firewall-cmd")
+    if fw_bin:
+        fw_active = subprocess.run(
+            ["systemctl", "is-active", "--quiet", "firewalld"],
+            capture_output=True,
+        ).returncode == 0
+        if fw_active:
+            has_gui = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+            pkexec_bin = shutil.which("pkexec")
+            sudo_bin = shutil.which("sudo")
+            cmd_str = f"firewall-cmd --permanent --add-port={DEFAULT_PORT}/tcp && firewall-cmd --reload"
+
+            res = None
+            if pkexec_bin and has_gui:
+                res = subprocess.run([pkexec_bin, "sh", "-c", cmd_str], capture_output=True, text=True)
+            elif sudo_bin and sys.stdin.isatty():
+                res = subprocess.run([sudo_bin, "sh", "-c", cmd_str])
+
+            if res is not None and res.returncode == 0:
+                log("Firewall rule added (firewalld TCP 4242).")
+            else:
+                log(f"Firewall rule skipped — run: sudo firewall-cmd --permanent --add-port={DEFAULT_PORT}/tcp && sudo firewall-cmd --reload")
+            return
+
+
+def _install_linux_fps_layer(install_dir: Path, log: Callable[[str], None]):
+    c_path = install_dir / "linux_fps_layer.c"
+    if not c_path.exists():
+        return
+
+    cc = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
+    if not cc:
+        log("Note: C compiler not found — skipping Vulkan FPS layer (install gcc for live FPS).")
+        return
+
+    so_path = install_dir / "libpulsedeck_fps.so"
+    res = subprocess.run(
+        [cc, "-O2", "-shared", "-fPIC", "-o", str(so_path), str(c_path), "-lpthread", "-ldl"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0 or not so_path.exists():
+        err = (res.stderr or res.stdout or "").strip().splitlines()
+        detail = err[-1] if err else f"exit code {res.returncode}"
+        log(f"Note: Could not build Vulkan FPS layer ({detail}).")
+        return
+
+    layer_dir = Path.home() / ".local" / "share" / "vulkan" / "implicit_layer.d"
+    layer_dir.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "file_format_version": "1.0.0",
+        "layer": {
+            "name": "VK_LAYER_PULSEDECK_fps",
+            "type": "GLOBAL",
+            "api_version": "1.3.0",
+            "library_path": str(so_path),
+            "implementation_version": "1",
+            "description": "PulseDeck Vulkan FPS & 1% Low Telemetry Layer",
+            "functions": {
+                "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+            },
+            "disable_environment": {
+                "DISABLE_PULSEDECK_FPS": "1"
+            },
+        },
+    }
+    (layer_dir / "pulsedeck_fps.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    log("Installed Vulkan FPS & 1% low layer.")
+
+
 def install_companion(add_firewall: bool, add_autostart: bool, log: Callable[[str], None]) -> Path:
     install_dir = get_install_dir()
     install_dir.mkdir(parents=True, exist_ok=True)
@@ -321,6 +431,9 @@ def install_companion(add_firewall: bool, add_autostart: bool, log: Callable[[st
         comp_src = resource_path("companion")
         for py_file in comp_src.glob("*.py"):
             shutil.copy2(py_file, install_dir / py_file.name)
+        fps_c = comp_src / "linux_fps_layer.c"
+        if fps_c.exists():
+            shutil.copy2(fps_c, install_dir / fps_c.name)
         shutil.copy2(comp_src / "requirements.txt", install_dir / "requirements.txt")
         assets_src = resource_path("assets")
         if assets_src.exists():
@@ -349,67 +462,118 @@ def install_companion(add_firewall: bool, add_autostart: bool, log: Callable[[st
                 shutil.copy2(svc_src, svc_dir / "pulsedeck-companion.service")
                 _run_cmd_stream(["systemctl", "--user", "daemon-reload"], None, log)
                 _run_cmd_stream(["systemctl", "--user", "enable", "--now", "pulsedeck-companion.service"], None, log)
-                log("Enabled systemd service.")
+                _run_cmd_stream(["systemctl", "--user", "restart", "pulsedeck-companion.service"], None, log)
+                log("Enabled and restarted systemd service.")
+
+        if add_firewall:
+            _configure_linux_firewall(log)
+
+        _install_linux_fps_layer(install_dir, log)
 
     return install_dir
 
 
+def _app_version_key(path: Path) -> tuple:
+    nums = [int(x) for x in re.findall(r"\d+", path.name)]
+    return tuple(nums) if nums else (0,)
+
+
 def _find_discord_resource_dirs() -> List[Path]:
     found: List[Path] = []
+    seen: set = set()
+
+    def _add(res_dir: Path):
+        if not res_dir.exists():
+            return
+        try:
+            resolved = str(res_dir.resolve())
+        except OSError:
+            resolved = str(res_dir)
+        if resolved not in seen:
+            seen.add(resolved)
+            found.append(res_dir)
+
     if sys.platform == "win32":
         local_app = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
         for channel in ("Discord", "DiscordPTB", "DiscordCanary"):
             base = local_app / channel
             if not base.exists():
                 continue
-            app_dirs = sorted(base.glob("app-*"), reverse=True)
+            app_dirs = sorted(base.glob("app-*"), key=_app_version_key, reverse=True)
             if app_dirs:
-                res_dir = app_dirs[0] / "resources"
-                if res_dir.exists():
-                    found.append(res_dir)
+                _add(app_dirs[0] / "resources")
     else:
-        for cand in (
+        user_bases = [
+            *(Path.home() / ".config" / ch for ch in ("discord", "discordptb", "discordcanary")),
+            *(Path.home() / ".local" / "share" / ch for ch in ("discord", "discordptb", "discordcanary")),
+            Path.home() / ".var" / "app" / "com.discordapp.Discord" / "config" / "discord",
+            Path.home() / ".var" / "app" / "com.discordapp.DiscordPTB" / "config" / "discordptb",
+            Path.home() / ".var" / "app" / "com.discordapp.DiscordCanary" / "config" / "discordcanary",
+        ]
+        for base in user_bases:
+            if not base.exists():
+                continue
+            app_dirs = sorted(base.glob("app-*"), key=_app_version_key, reverse=True)
+            for app_dir in app_dirs:
+                res_dir = app_dir / "resources"
+                if res_dir.exists():
+                    _add(res_dir)
+                    break
+
+        static_cands = (
             Path("/opt/discord/resources"),
             Path("/opt/discord-canary/resources"),
             Path("/opt/discord-ptb/resources"),
             Path("/usr/share/discord/resources"),
-        ):
-            if cand.exists():
-                found.append(cand)
+            Path("/usr/share/discord-canary/resources"),
+            Path("/usr/share/discord-ptb/resources"),
+            Path("/usr/lib/discord/resources"),
+            Path("/usr/lib64/discord/resources"),
+            Path("/var/lib/flatpak/app/com.discordapp.Discord/current/active/files/discord/resources"),
+            Path.home() / ".local" / "share" / "flatpak" / "app" / "com.discordapp.Discord" / "current" / "active" / "files" / "discord" / "resources",
+        )
+        for cand in static_cands:
+            _add(cand)
     return found
 
 
 def _configure_vesktop(dist_dir: Optional[Path], log: Callable[[str], None], only_remove_pulsedeck: bool = False) -> bool:
     if sys.platform == "win32":
-        cfg_dir = Path(os.environ.get("APPDATA", "")) / "vesktop"
+        cfg_dirs = [Path(os.environ.get("APPDATA", "")) / "vesktop"]
     else:
-        cfg_dir = Path.home() / ".config" / "vesktop"
+        cfg_dirs = [
+            Path.home() / ".config" / "vesktop",
+            Path.home() / ".var" / "app" / "dev.vencord.Vesktop" / "config" / "vesktop",
+        ]
 
-    if not cfg_dir.exists():
-        return False
+    changed_any = False
+    for cfg_dir in cfg_dirs:
+        if not cfg_dir.exists():
+            continue
 
-    settings_path = cfg_dir / "settings.json"
-    data = {}
-    if settings_path.exists():
-        try:
-            data = json.loads(settings_path.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
+        settings_path = cfg_dir / "settings.json"
+        data = {}
+        if settings_path.exists():
+            try:
+                data = json.loads(settings_path.read_text(encoding="utf-8"))
+            except Exception:
+                data = {}
 
-    if dist_dir is None:
-        cur = str(data.get("vencordDir", ""))
-        if not only_remove_pulsedeck or "PulseDeck" in cur or "pulsedeck" in cur.lower():
-            if "vencordDir" in data:
-                data.pop("vencordDir", None)
-                settings_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-                log("Removed PulseDeck vencordDir from Vesktop.")
-                return True
-        return False
+        if dist_dir is None:
+            cur = str(data.get("vencordDir", ""))
+            if not only_remove_pulsedeck or "PulseDeck" in cur or "pulsedeck" in cur.lower():
+                if "vencordDir" in data:
+                    data.pop("vencordDir", None)
+                    settings_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                    log(f"Removed PulseDeck vencordDir from Vesktop ({cfg_dir}).")
+                    changed_any = True
+        else:
+            data["vencordDir"] = str(dist_dir)
+            settings_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            log(f"Configured Vesktop ({cfg_dir}) -> {dist_dir}")
+            changed_any = True
 
-    data["vencordDir"] = str(dist_dir)
-    settings_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    log(f"Configured Vesktop -> {dist_dir}")
-    return True
+    return changed_any
 
 
 def _patch_discord_with_dist(dist_dir: Path, log: Callable[[str], None]):
@@ -462,8 +626,10 @@ def _patch_discord_with_dist(dist_dir: Path, log: Callable[[str], None]):
 
     if not patched_any:
         log(f"No Discord/Vesktop install found. Bundle saved at: {dist_dir}")
-    else:
+    elif sys.platform == "win32":
         log("Launch Discord and enable 'PulseDeckBridge' in Vencord Plugins.")
+    else:
+        log("Fully quit and relaunch Discord, then enable 'PulseDeckBridge' in Vencord Plugins.")
 
 
 def install_discord_prebuilt(install_dir: Path, log: Callable[[str], None]):
@@ -635,6 +801,11 @@ def uninstall_pulsedeck(log: Callable[[str], None]):
             pass
         except Exception:
             pass
+    else:
+        layer_json = Path.home() / ".local" / "share" / "vulkan" / "implicit_layer.d" / "pulsedeck_fps.json"
+        if layer_json.exists():
+            layer_json.unlink()
+            log("Removed Vulkan FPS layer.")
 
     # 4. Remove install folder (schedule delayed self-delete if running from inside install_dir)
     if install_dir.exists():
@@ -813,7 +984,12 @@ def _run_gui_ctk(start_uninstall: bool = False):
     opts_inner.pack(fill="x", padx=16, pady=12)
 
     autostart_var = ctk.BooleanVar(value=True)
-    firewall_var = ctk.BooleanVar(value=(sys.platform == "win32"))
+    has_firewall = (
+        sys.platform == "win32"
+        or bool(shutil.which("ufw"))
+        or bool(shutil.which("firewall-cmd"))
+    )
+    firewall_var = ctk.BooleanVar(value=has_firewall)
 
     ctk.CTkCheckBox(
         opts_inner,
@@ -827,7 +1003,7 @@ def _run_gui_ctk(start_uninstall: bool = False):
         font=("Segoe UI", 13),
     ).pack(anchor="w", pady=2)
 
-    if sys.platform == "win32":
+    if has_firewall:
         ctk.CTkCheckBox(
             opts_inner,
             text="Allow firewall (4242)",
@@ -1124,7 +1300,12 @@ def _run_gui_tk(start_uninstall: bool = False):
     opts_card.pack(fill="x", padx=22, pady=6)
 
     autostart_var = tk.BooleanVar(value=True)
-    firewall_var = tk.BooleanVar(value=(sys.platform == "win32"))
+    has_firewall = (
+        sys.platform == "win32"
+        or bool(shutil.which("ufw"))
+        or bool(shutil.which("firewall-cmd"))
+    )
+    firewall_var = tk.BooleanVar(value=has_firewall)
 
     tk.Checkbutton(
         opts_card,
@@ -1138,7 +1319,7 @@ def _run_gui_tk(start_uninstall: bool = False):
         activeforeground="#FFFFFF",
     ).pack(anchor="w")
 
-    if sys.platform == "win32":
+    if has_firewall:
         tk.Checkbutton(
             opts_card,
             text="Allow firewall (4242)",
@@ -1332,7 +1513,7 @@ def run_cli(start_uninstall: bool = False):
     lan_ip = detect_lan_ip()
     mac = detect_mac(lan_ip)
     print(f"PulseDeck CLI | IP: {lan_ip}:{DEFAULT_PORT} | MAC: {mac}")
-    inst_dir = install_companion(add_firewall=False, add_autostart=True, log=print)
+    inst_dir = install_companion(add_firewall=True, add_autostart=True, log=print)
     print("\nDiscord setup:")
     print("  1) Vencord (Pre-built)")
     print("  2) Vencord (Build from source)")

@@ -5,6 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment=PYTHONUNBUFFERED=1
 WorkingDirectory=%h/.local/share/pulsedeck
 ExecStart=%h/.local/share/pulsedeck/venv/bin/python %h/.local/share/pulsedeck/pulsedeck_host.py
 Restart=always

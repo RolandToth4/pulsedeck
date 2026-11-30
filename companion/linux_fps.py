@@ -1,13 +1,15 @@
 """
 PulseDeck Companion Agent
 Linux FPS / Frametime Reader
-Optionally reads live stats from Gamescope stats pipe/file if present.
+Reads live stats from PulseDeck's Vulkan implicit layer (/dev/shm/pulsedeck_fps_*.txt)
+with fallback to Gamescope stats pipe/file if present.
 """
 
 import collections
+import glob
 import os
 import time
-from typing import Dict, Any
+from typing import Dict, Any, List, Optional
 
 
 class LinuxFPSReader:
@@ -30,7 +32,101 @@ class LinuxFPSReader:
             "frametime_history": list(self.frametime_history),
         }
 
+    def _read_vulkan_layer_telemetry(self) -> Optional[Dict[str, Any]]:
+        now = time.time()
+        best_mtime = 0.0
+        best_data: Optional[Dict[str, Any]] = None
+
+        for path in glob.glob("/dev/shm/pulsedeck_fps_*.txt"):
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+
+            age = now - mtime
+            if age > 30.0:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                continue
+
+            if age > 3.0 or mtime <= best_mtime:
+                continue
+
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    content = f.read()
+            except OSError:
+                continue
+
+            fields: Dict[str, str] = {}
+            for ln in content.splitlines():
+                if "=" in ln:
+                    k, v = ln.split("=", 1)
+                    fields[k.strip().lower()] = v.strip()
+
+            try:
+                fps = float(fields.get("fps", "0"))
+                fps_1pct = float(fields.get("fps_1pct", "0"))
+                ft_ms = float(fields.get("frametime_ms", "0"))
+            except ValueError:
+                continue
+
+            if fps <= 1.0:
+                continue
+
+            proc = fields.get("process", "GAME").strip() or "GAME"
+            history_vals: List[float] = []
+            hist_raw = fields.get("history", "")
+            if hist_raw:
+                for token in hist_raw.split(","):
+                    token = token.strip()
+                    if not token:
+                        continue
+                    try:
+                        history_vals.append(round(float(token), 2))
+                    except ValueError:
+                        pass
+
+            best_mtime = mtime
+            best_data = {
+                "process": proc,
+                "fps": fps,
+                "fps_1pct": fps_1pct,
+                "ft_ms": ft_ms,
+                "history": history_vals,
+            }
+
+        if best_data is None:
+            return None
+
+        fps = best_data["fps"]
+        ft_ms = best_data["ft_ms"] if best_data["ft_ms"] > 0.0 else round(1000.0 / fps, 2)
+        fps_1pct = best_data["fps_1pct"] if best_data["fps_1pct"] > 0.5 else round(fps * 0.85, 1)
+
+        history_vals = best_data["history"]
+        if history_vals:
+            trimmed = history_vals[-self.history_size:]
+            padded = [0.0] * max(0, self.history_size - len(trimmed)) + trimmed
+            self.frametime_history = collections.deque(padded, maxlen=self.history_size)
+        else:
+            self.frametime_history.append(round(ft_ms, 2))
+
+        return {
+            "active": True,
+            "process": best_data["process"],
+            "fps": round(fps, 1),
+            "fps_1percent_low": round(fps_1pct, 1),
+            "frametime_ms": round(ft_ms, 2),
+            "frametime_history": list(self.frametime_history),
+        }
+
     def read_telemetry(self) -> Dict[str, Any]:
+        vulkan_data = self._read_vulkan_layer_telemetry()
+        if vulkan_data is not None:
+            return vulkan_data
+
         if not self.stats_path or not os.path.exists(self.stats_path):
             return self._idle_payload()
 
