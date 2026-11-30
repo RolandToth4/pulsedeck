@@ -42,6 +42,12 @@ class OledPreservationEngine(
     private val _driftOffset = MutableStateFlow(IntOffset.Zero)
     val driftOffset: StateFlow<IntOffset> = _driftOffset.asStateFlow()
 
+    private val _topEdgeDriftOffset = MutableStateFlow(IntOffset.Zero)
+    val topEdgeDriftOffset: StateFlow<IntOffset> = _topEdgeDriftOffset.asStateFlow()
+
+    private val _bottomEdgeDriftOffset = MutableStateFlow(IntOffset.Zero)
+    val bottomEdgeDriftOffset: StateFlow<IntOffset> = _bottomEdgeDriftOffset.asStateFlow()
+
     private val _ambientColor = MutableStateFlow<Color?>(null)
     val ambientColor: StateFlow<Color?> = _ambientColor.asStateFlow()
 
@@ -68,11 +74,17 @@ class OledPreservationEngine(
         startDriftLoop()
     }
 
+    private fun resetDriftOffsets() {
+        _driftOffset.value = IntOffset.Zero
+        _topEdgeDriftOffset.value = IntOffset.Zero
+        _bottomEdgeDriftOffset.value = IntOffset.Zero
+    }
+
     fun onUserInteraction() {
         lastInteractionTime.set(System.currentTimeMillis())
         if (_mode.value == OledMode.PASSIVE) {
             _mode.value = OledMode.ACTIVE
-            _driftOffset.value = IntOffset.Zero
+            resetDriftOffsets()
         }
     }
 
@@ -129,7 +141,7 @@ class OledPreservationEngine(
                 } else {
                     if (_mode.value != OledMode.ACTIVE) {
                         _mode.value = OledMode.ACTIVE
-                        _driftOffset.value = IntOffset.Zero
+                        resetDriftOffsets()
                     }
                 }
             }
@@ -159,20 +171,24 @@ class OledPreservationEngine(
         maxDriftY = (radius * 0.65f).toInt().coerceAtMost((currentHeightPx * 0.12f).toInt().coerceAtLeast(15))
     }
 
-    private fun generateNextDrift() {
-        val prevOffset = _driftOffset.value
-        val minJump = (maxDriftX * 0.4f).toInt().coerceAtLeast(15)
-
+    private fun pickRandomOffset(
+        prev: IntOffset,
+        minX: Int,
+        maxX: Int,
+        minY: Int,
+        maxY: Int,
+        minJump: Int
+    ): IntOffset {
         var bestDx = 0
         var bestDy = 0
         var maxDist = -1.0
 
         for (attempt in 0 until 16) {
-            val candidateX = Random.nextInt(-maxDriftX, maxDriftX + 1)
-            val candidateY = Random.nextInt(-maxDriftY, maxDriftY + 1)
+            val candidateX = Random.nextInt(minX, maxX + 1)
+            val candidateY = Random.nextInt(minY, maxY + 1)
             val dist = kotlin.math.hypot(
-                (candidateX - prevOffset.x).toDouble(),
-                (candidateY - prevOffset.y).toDouble()
+                (candidateX - prev.x).toDouble(),
+                (candidateY - prev.y).toDouble()
             )
             if (dist > maxDist) {
                 maxDist = dist
@@ -186,7 +202,41 @@ class OledPreservationEngine(
             }
         }
 
-        _driftOffset.value = IntOffset(bestDx, bestDy)
+        return IntOffset(bestDx, bestDy)
+    }
+
+    private fun generateNextDrift() {
+        val minJump = (maxDriftX * 0.4f).toInt().coerceAtLeast(15)
+        _driftOffset.value = pickRandomOffset(
+            prev = _driftOffset.value,
+            minX = -maxDriftX,
+            maxX = maxDriftX,
+            minY = -maxDriftY,
+            maxY = maxDriftY,
+            minJump = minJump
+        )
+
+        val edgeMaxX = (maxDriftX * 1.5f).toInt().coerceAtMost((currentWidthPx * 0.18f).toInt().coerceAtLeast(24))
+        val edgeMaxY = (maxDriftY * 0.45f).toInt().coerceIn(6, 22)
+        val edgeMinJump = (edgeMaxX * 0.35f).toInt().coerceAtLeast(12)
+
+        _topEdgeDriftOffset.value = pickRandomOffset(
+            prev = _topEdgeDriftOffset.value,
+            minX = -edgeMaxX,
+            maxX = edgeMaxX,
+            minY = 0,
+            maxY = edgeMaxY,
+            minJump = edgeMinJump
+        )
+
+        _bottomEdgeDriftOffset.value = pickRandomOffset(
+            prev = _bottomEdgeDriftOffset.value,
+            minX = -edgeMaxX,
+            maxX = edgeMaxX,
+            minY = -edgeMaxY,
+            maxY = 0,
+            minJump = edgeMinJump
+        )
     }
 
     fun applyRefreshRateLock(activity: Activity, force120Hz: Boolean) {
@@ -203,13 +253,25 @@ class OledPreservationEngine(
 }
 
 @Composable
-fun Modifier.burnInDrift(engine: OledPreservationEngine): Modifier {
-    val currentOffset by engine.driftOffset.collectAsState()
+private fun Modifier.animatedDrift(offsetFlow: StateFlow<IntOffset>, label: String): Modifier {
+    val currentOffset by offsetFlow.collectAsState()
     val animatedOffset by animateIntOffsetAsState(
         targetValue = currentOffset,
         animationSpec = tween(durationMillis = 2400, easing = FastOutSlowInEasing),
-        label = "OledBurnInDrift"
+        label = label
     )
 
     return this.offset { animatedOffset }
 }
+
+@Composable
+fun Modifier.burnInDrift(engine: OledPreservationEngine): Modifier =
+    animatedDrift(engine.driftOffset, "OledBurnInDrift")
+
+@Composable
+fun Modifier.topEdgeBurnInDrift(engine: OledPreservationEngine): Modifier =
+    animatedDrift(engine.topEdgeDriftOffset, "OledTopEdgeBurnInDrift")
+
+@Composable
+fun Modifier.bottomEdgeBurnInDrift(engine: OledPreservationEngine): Modifier =
+    animatedDrift(engine.bottomEdgeDriftOffset, "OledBottomEdgeBurnInDrift")

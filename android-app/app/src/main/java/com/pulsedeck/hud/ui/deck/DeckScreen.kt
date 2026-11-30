@@ -68,7 +68,9 @@ import com.pulsedeck.hud.data.model.PingMetrics
 import com.pulsedeck.hud.data.network.HostRuntimeState
 import com.pulsedeck.hud.engine.OledMode
 import com.pulsedeck.hud.engine.OledPreservationEngine
+import com.pulsedeck.hud.engine.bottomEdgeBurnInDrift
 import com.pulsedeck.hud.engine.burnInDrift
+import com.pulsedeck.hud.engine.topEdgeBurnInDrift
 import com.pulsedeck.hud.ui.components.AmbientGlowBackground
 import com.pulsedeck.hud.ui.components.OsBadgeIcon
 import com.pulsedeck.hud.ui.deck.tabs.ChronometerTab
@@ -456,8 +458,8 @@ fun DeckScreen(
                     ) {
                         AnimatedVisibility(
                             visible = showMiniClock,
-                            enter = fadeIn(tween(350)) + slideInVertically(tween(350)) { it },
-                            exit = fadeOut(tween(250)) + slideOutVertically(tween(250)) { it }
+                            enter = fadeIn(tween(350)) + slideInVertically(tween(350)) { -it },
+                            exit = fadeOut(tween(250)) + slideOutVertically(tween(250)) { -it }
                         ) {
                             TopBarClockStatus(
                                 timeText = miniTimeText,
@@ -498,41 +500,43 @@ fun DeckScreen(
                     }
                 }
             }
+        }
 
-            AnimatedVisibility(
-                visible = isPassive && showMiniClock,
-                enter = fadeIn(tween(350)) + slideInVertically(tween(350)) { it },
-                exit = fadeOut(tween(250)) + slideOutVertically(tween(250)) { it },
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 8.dp)
-            ) {
-                TopBarClockStatus(
-                    timeText = miniTimeText,
-                    dateText = miniDateText,
-                    isPassive = true,
-                    fontFamily = fontFamily
+        AnimatedVisibility(
+            visible = isPassive && showMiniClock,
+            enter = fadeIn(tween(350)) + slideInVertically(tween(350)) { -it },
+            exit = fadeOut(tween(250)) + slideOutVertically(tween(250)) { -it },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .topEdgeBurnInDrift(oledEngine)
+                .padding(top = 12.dp)
+        ) {
+            TopBarClockStatus(
+                timeText = miniTimeText,
+                dateText = miniDateText,
+                isPassive = true,
+                fontFamily = fontFamily
+            )
+        }
+
+        AnimatedVisibility(
+            visible = showMediaPill,
+            enter = fadeIn(tween(400)) + slideInVertically(tween(400)) { it / 2 },
+            exit = fadeOut(tween(300)) + slideOutVertically(tween(300)) { it / 2 },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .bottomEdgeBurnInDrift(oledEngine)
+                .padding(bottom = 14.dp)
+        ) {
+            val pillTarget = playingMediaHostPair ?: lastPlayingMediaPair
+            if (pillTarget != null) {
+                val (mediaHostId, mediaState) = pillTarget
+                PassiveMediaNowBar(
+                    media = mediaState.telemetry.media,
+                    albumArtBase64 = mediaState.albumArtBase64,
+                    fontFamily = fontFamily,
+                    onClick = { scrollToPage(DeckPage.PcMedia(mediaHostId)) }
                 )
-            }
-
-            AnimatedVisibility(
-                visible = showMediaPill,
-                enter = fadeIn(tween(400)) + slideInVertically(tween(400)) { it / 2 },
-                exit = fadeOut(tween(300)) + slideOutVertically(tween(300)) { it / 2 },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 12.dp)
-            ) {
-                val pillTarget = playingMediaHostPair ?: lastPlayingMediaPair
-                if (pillTarget != null) {
-                    val (mediaHostId, mediaState) = pillTarget
-                    PassiveMediaNowBar(
-                        media = mediaState.telemetry.media,
-                        albumArtBase64 = mediaState.albumArtBase64,
-                        fontFamily = fontFamily,
-                        onClick = { scrollToPage(DeckPage.PcMedia(mediaHostId)) }
-                    )
-                }
             }
         }
     }
