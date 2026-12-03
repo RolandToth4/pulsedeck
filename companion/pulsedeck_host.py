@@ -95,6 +95,7 @@ class PulseDeckDaemon:
         self.client_rates: Dict[Any, int] = {}
         self.stream_watchers: Set[Any] = set()
         self._stream_sending: Set[Any] = set()
+        self._logged_first_stream_frame = False
 
         self.os_type, self.os_name = detect_os_info()
         self.rtss = FPSReader(history_size=120)
@@ -154,9 +155,15 @@ class PulseDeckDaemon:
                 stream_key = msg.get("stream_key")
                 if cmd == "watch_stream":
                     self.stream_watchers.add(websocket)
+                    self._logged_first_stream_frame = False
                 elif cmd == "stop_watch_stream":
                     self.stream_watchers.discard(websocket)
+                    self._logged_first_stream_frame = False
                 success = await self.discord.send_command(cmd, sound_id, guild_id, stream_key)
+                if cmd == "watch_stream":
+                    print(f"[PULSEDECK] Stream watch requested: {stream_key} (forwarded={success})")
+                elif cmd == "stop_watch_stream":
+                    print("[PULSEDECK] Stream watch stopped")
                 await websocket.send(json.dumps({
                     "type": "discord_ack",
                     "command": cmd,
@@ -198,6 +205,9 @@ class PulseDeckDaemon:
     async def _forward_stream_frame(self, frame_bytes: bytes):
         if not self.stream_watchers:
             return
+        if not self._logged_first_stream_frame:
+            self._logged_first_stream_frame = True
+            print(f"[PULSEDECK] Forwarding stream frames ({len(frame_bytes)} bytes, watchers={len(self.stream_watchers)})")
         for ws in list(self.stream_watchers):
             if ws in self._stream_sending or ws not in self.connected_clients:
                 continue

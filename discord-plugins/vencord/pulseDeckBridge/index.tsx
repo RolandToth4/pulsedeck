@@ -12,7 +12,7 @@ import {
 const VoiceStateStore = findStoreLazy("VoiceStateStore");
 const MediaEngineStore = findStoreLazy("MediaEngineStore");
 const ApplicationStreamingStore = findStoreLazy("ApplicationStreamingStore");
-const StreamRTCConnectionStore = findStoreLazy("StreamRTCConnectionStore");
+const VideoStreamStore = findStoreLazy("VideoStreamStore");
 const GuildMemberStore = findStoreLazy("GuildMemberStore");
 const SoundboardStore = findStoreLazy("SoundboardStore");
 const RunningGameStore = findStoreLazy("RunningGameStore");
@@ -21,7 +21,8 @@ const VoiceActions = findByPropsLazy("toggleSelfMute", "toggleSelfDeaf");
 const VideoActions = findByPropsLazy("setVideoEnabled");
 const VoiceChannelActions = findByPropsLazy("selectVoiceChannel");
 const StreamActions = findByPropsLazy("stopStream");
-const WatchStreamActions = findByPropsLazy("watchStream");
+const watchStreamFn = findByCodeLazy("STREAM_WATCH", "allowMultiple", "selectParticipant");
+const acquireDirectVideoFn = findByCodeLazy("addDirectVideoOutputSink", "removeDirectVideoOutputSink");
 const MediaStreamUtils = findByPropsLazy("getMediaStream");
 const startStreamFn = findByCodeLazy("STREAM_START");
 const stopStreamFn = findByCodeLazy("STREAM_STOP");
@@ -37,9 +38,15 @@ let reconnectTimer: number | null = null;
 let syncTimer: number | null = null;
 let stopped = false;
 
+interface VideoStreamLease {
+    stream: MediaStream;
+    release: () => void;
+}
+
 let captureTimer: number | null = null;
 let captureCanvas: HTMLCanvasElement | null = null;
 let hiddenStreamVideo: HTMLVideoElement | null = null;
+let activeStreamLease: VideoStreamLease | null = null;
 let attachedMediaStreamId: string | null = null;
 let activeWatchedStreamKey: string | null = null;
 let frameInFlight = false;
@@ -307,6 +314,15 @@ function stopStreamCapture() {
     activeWatchedStreamKey = null;
     attachedMediaStreamId = null;
 
+    if (activeStreamLease) {
+        try {
+            activeStreamLease.release();
+        } catch {
+            // Ignore lease release errors
+        }
+        activeStreamLease = null;
+    }
+
     if (hiddenStreamVideo) {
         try {
             hiddenStreamVideo.pause();
@@ -337,6 +353,85 @@ function getMediaStreamForId(streamId: string): MediaStream | null {
     return null;
 }
 
+function parseStreamKey(streamKey: string): {
+    streamType: string;
+    streamKey: string;
+    guildId: string | null;
+    channelId: string;
+    ownerId: string;
+} | null {
+    const parts = streamKey.split(":");
+    if (parts[0] === "guild" && parts.length >= 4) {
+        return {
+            streamType: "guild",
+            streamKey,
+            guildId: parts[1],
+            channelId: parts[2],
+            ownerId: parts[3]
+        };
+    }
+    if (parts[0] === "call" && parts.length >= 3) {
+        return {
+            streamType: "call",
+            streamKey,
+            guildId: null,
+            channelId: parts[1],
+            ownerId: parts[2]
+        };
+    }
+    return null;
+}
+
+function acquireStreamLease(videoStreamId: string): VideoStreamLease | null {
+    const createDiscordStream = (window as any)?.createDiscordStream;
+    if (typeof createDiscordStream === "function") {
+        try {
+            const lease = acquireDirectVideoFn?.(videoStreamId);
+            if (lease?.stream instanceof MediaStream) {
+                return {
+                    stream: lease.stream,
+                    release: () => {
+                        try {
+                            lease.release?.();
+                        } catch {
+                            // Ignore
+                        }
+                    }
+                };
+            }
+        } catch {
+            // Fall back to direct DiscordNative call
+        }
+
+        try {
+            const voiceModule = (window as any)?.DiscordNative?.nativeModules?.requireModule?.("discord_voice");
+            const stream = createDiscordStream(videoStreamId);
+            if (stream instanceof MediaStream) {
+                voiceModule?.addDirectVideoOutputSink?.(videoStreamId);
+                return {
+                    stream,
+                    release: () => {
+                        try {
+                            voiceModule?.removeDirectVideoOutputSink?.(videoStreamId);
+                        } catch {
+                            // Ignore
+                        }
+                    }
+                };
+            }
+        } catch {
+            // Ignore
+        }
+    }
+
+    const mediaStream = getMediaStreamForId(videoStreamId);
+    if (mediaStream) {
+        return { stream: mediaStream, release: () => {} };
+    }
+
+    return null;
+}
+
 function isMirroredSelfVideo(video: HTMLVideoElement): boolean {
     try {
         const cls = (video.className || "").toLowerCase();
@@ -351,26 +446,63 @@ function isMirroredSelfVideo(video: HTMLVideoElement): boolean {
 
 function resolveStreamVideoElement(streamKey: string): HTMLVideoElement | null {
     try {
-        const streamId = StreamRTCConnectionStore?.getStreamId?.(streamKey);
-        if (streamId) {
-            const mediaStream = getMediaStreamForId(String(streamId));
-            if (mediaStream) {
-                if (!hiddenStreamVideo) {
-                    hiddenStreamVideo = document.createElement("video");
-                    hiddenStreamVideo.muted = true;
-                    hiddenStreamVideo.autoplay = true;
-                    hiddenStreamVideo.playsInline = true;
-                    hiddenStreamVideo.style.display = "none";
-                    document.body?.appendChild(hiddenStreamVideo);
+        const parsed = parseStreamKey(streamKey) ?? findStreamObject(streamKey);
+        const ownerId = parsed?.ownerId ? String(parsed.ownerId) : "";
+        const guildId = parsed?.guildId ? String(parsed.guildId) : null;
+        const rawStreamId = ownerId
+            ? (VideoStreamStore?.getStreamId?.(ownerId, guildId, "stream")
+                ?? VideoStreamStore?.getStreamId?.(ownerId, null, "stream"))
+            : null;
+        const videoStreamId = rawStreamId != null ? String(rawStreamId) : null;
+
+        if (videoStreamId) {
+            if (attachedMediaStreamId !== videoStreamId || !hiddenStreamVideo || !hiddenStreamVideo.srcObject) {
+                if (activeStreamLease) {
+                    try {
+                        activeStreamLease.release();
+                    } catch {
+                        // Ignore
+                    }
+                    activeStreamLease = null;
                 }
-                if (attachedMediaStreamId !== String(streamId) || hiddenStreamVideo.srcObject !== mediaStream) {
-                    hiddenStreamVideo.srcObject = mediaStream;
-                    attachedMediaStreamId = String(streamId);
+
+                const lease = acquireStreamLease(videoStreamId);
+                if (lease) {
+                    if (!hiddenStreamVideo) {
+                        hiddenStreamVideo = document.createElement("video");
+                        hiddenStreamVideo.muted = true;
+                        hiddenStreamVideo.autoplay = true;
+                        hiddenStreamVideo.playsInline = true;
+                        hiddenStreamVideo.style.cssText =
+                            "position: fixed; left: 0; top: 0; width: 2px; height: 2px; opacity: 0.001; pointer-events: none; z-index: -1;";
+                        hiddenStreamVideo.addEventListener("pause", () => {
+                            if (activeWatchedStreamKey && hiddenStreamVideo) {
+                                void hiddenStreamVideo.play().catch(() => {});
+                            }
+                        });
+                        document.body?.appendChild(hiddenStreamVideo);
+                    }
+
+                    activeStreamLease = lease;
+                    attachedMediaStreamId = videoStreamId;
+                    hiddenStreamVideo.srcObject = lease.stream;
                     void hiddenStreamVideo.play().catch(() => {});
+
+                    try {
+                        FluxDispatcher.dispatch({
+                            type: "VIDEO_SIZE_UPDATE",
+                            streamId: videoStreamId,
+                            dimensions: { width: STREAM_MAX_WIDTH, height: STREAM_MAX_HEIGHT },
+                            zoom: 1
+                        });
+                    } catch {
+                        // Ignore dispatch errors
+                    }
                 }
-                if (hiddenStreamVideo.readyState >= 2 && hiddenStreamVideo.videoWidth >= 160 && hiddenStreamVideo.videoHeight >= 90) {
-                    return hiddenStreamVideo;
-                }
+            }
+
+            if (hiddenStreamVideo && hiddenStreamVideo.readyState >= 2 && hiddenStreamVideo.videoWidth >= 64 && hiddenStreamVideo.videoHeight >= 36) {
+                return hiddenStreamVideo;
             }
         }
     } catch {
@@ -403,32 +535,41 @@ function findStreamObject(streamKey: string): any {
     const channelId = SelectedChannelStore?.getVoiceChannelId?.();
     const channel = channelId ? ChannelStore?.getChannel?.(channelId) : null;
     const guildId = channel?.guild_id ?? null;
+    const parsed = parseStreamKey(streamKey);
+
+    const normalize = (obj: any) => {
+        if (!obj) return null;
+        const gId = obj.guildId ?? parsed?.guildId ?? guildId ?? null;
+        const chId = obj.channelId ?? parsed?.channelId ?? channelId ?? null;
+        const owId = obj.ownerId ?? parsed?.ownerId ?? null;
+        const sType = obj.streamType ?? (gId ? "guild" : "call");
+        if (!chId || !owId) return null;
+        return {
+            ...obj,
+            streamType: sType,
+            guildId: gId,
+            channelId: chId,
+            ownerId: owId
+        };
+    };
 
     const candidates = getRawActiveStreams(channelId ?? null, guildId);
     for (const s of candidates) {
         if (encodeStreamKey(s, s?.ownerId) === streamKey) {
-            return s;
+            return normalize(s);
         }
     }
 
-    const parts = streamKey.split(":");
-    if (parts[0] === "guild" && parts.length >= 4) {
+    if (parsed) {
         try {
-            const found = ApplicationStreamingStore?.getStreamForUser?.(parts[3], parts[1]);
-            if (found) return found;
+            const found = parsed.guildId
+                ? ApplicationStreamingStore?.getStreamForUser?.(parsed.ownerId, parsed.guildId)
+                : ApplicationStreamingStore?.getStreamForUser?.(parsed.ownerId);
+            if (found) return normalize(found);
         } catch {
             // Ignore
         }
-        return { streamType: "guild", streamKey, guildId: parts[1], channelId: parts[2], ownerId: parts[3] };
-    }
-    if (parts[0] === "call" && parts.length >= 3) {
-        try {
-            const found = ApplicationStreamingStore?.getStreamForUser?.(parts[2]);
-            if (found) return found;
-        } catch {
-            // Ignore
-        }
-        return { streamType: "call", streamKey, guildId: null, channelId: parts[1], ownerId: parts[2] };
+        return parsed;
     }
     return null;
 }
@@ -440,14 +581,25 @@ function startStreamCapture(streamKey: string) {
     activeWatchedStreamKey = streamKey;
 
     try {
-        const alreadyOpen = Boolean(StreamRTCConnectionStore?.getStreamId?.(streamKey));
-        if (!alreadyOpen) {
+        const existing = ApplicationStreamingStore?.getActiveStreamForStreamKey?.(streamKey);
+        const needsWatch = !existing || existing.state === "ENDED" || existing.state === "FAILED";
+        if (needsWatch) {
             const streamObj = findStreamObject(streamKey);
+            let watched = false;
             if (streamObj) {
-                const watchFn = typeof WatchStreamActions?.watchStream === "function"
-                    ? WatchStreamActions.watchStream
-                    : (typeof StreamActions?.watchStream === "function" ? StreamActions.watchStream : null);
-                watchFn?.(streamObj);
+                try {
+                    watchStreamFn(streamObj, { forceMultiple: true, noFocus: true });
+                    watched = true;
+                } catch (err) {
+                    console.warn("[PulseDeckBridge] watchStreamFn failed, falling back to FluxDispatcher:", err);
+                }
+            }
+            if (!watched) {
+                FluxDispatcher.dispatch({
+                    type: "STREAM_WATCH",
+                    streamKey,
+                    allowMultiple: true
+                });
             }
         }
     } catch (err) {
