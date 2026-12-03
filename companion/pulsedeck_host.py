@@ -156,14 +156,19 @@ class PulseDeckDaemon:
                 if cmd == "watch_stream":
                     self.stream_watchers.add(websocket)
                     self._logged_first_stream_frame = False
-                elif cmd == "stop_watch_stream":
-                    self.stream_watchers.discard(websocket)
-                    self._logged_first_stream_frame = False
-                success = await self.discord.send_command(cmd, sound_id, guild_id, stream_key)
-                if cmd == "watch_stream":
+                    success = await self.discord.send_command(cmd, sound_id, guild_id, stream_key)
                     print(f"[PULSEDECK] Stream watch requested: {stream_key} (forwarded={success})")
                 elif cmd == "stop_watch_stream":
-                    print("[PULSEDECK] Stream watch stopped")
+                    self.stream_watchers.discard(websocket)
+                    if not self.stream_watchers:
+                        self._logged_first_stream_frame = False
+                        success = await self.discord.send_command(cmd, sound_id, guild_id, stream_key)
+                        print("[PULSEDECK] Stream watch stopped")
+                    else:
+                        success = True
+                        print(f"[PULSEDECK] Stream watcher removed (remaining={len(self.stream_watchers)})")
+                else:
+                    success = await self.discord.send_command(cmd, sound_id, guild_id, stream_key)
                 await websocket.send(json.dumps({
                     "type": "discord_ack",
                     "command": cmd,

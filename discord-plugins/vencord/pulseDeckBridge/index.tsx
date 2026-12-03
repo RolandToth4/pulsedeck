@@ -30,7 +30,8 @@ const stopStreamFn = findByCodeLazy("STREAM_STOP");
 const BRIDGE_URL = "ws://127.0.0.1:4243";
 const STREAM_MAX_WIDTH = 1280;
 const STREAM_MAX_HEIGHT = 720;
-const STREAM_INTERVAL_MS = 50;
+const STREAM_INTERVAL_MS = 40;
+const STREAM_JPEG_QUALITY = 0.65;
 const STREAM_MAX_BUFFERED_BYTES = 262144;
 
 let ws: WebSocket | null = null;
@@ -43,13 +44,21 @@ interface VideoStreamLease {
     release: () => void;
 }
 
+let captureSessionId = 0;
 let captureTimer: number | null = null;
+let captureWorker: Worker | null = null;
+let captureWorkerUrl: string | null = null;
 let captureCanvas: HTMLCanvasElement | null = null;
+let offscreenCaptureCanvas: any = null;
 let hiddenStreamVideo: HTMLVideoElement | null = null;
 let activeStreamLease: VideoStreamLease | null = null;
+let activeFrameReader: { read: () => Promise<{ value?: any; done: boolean }>; cancel: () => Promise<any> } | null = null;
+let trackProcessorActive = false;
+let trackProcessorFrameCount = 0;
 let attachedMediaStreamId: string | null = null;
 let activeWatchedStreamKey: string | null = null;
 let frameInFlight = false;
+let lastFrameSentMs = 0;
 
 interface ActiveStreamEntry {
     stream_key: string;
@@ -306,11 +315,42 @@ function getOtherActiveStreams(
 }
 
 function stopStreamCapture() {
+    captureSessionId++;
+
     if (captureTimer !== null) {
         clearInterval(captureTimer);
         captureTimer = null;
     }
+    if (captureWorker) {
+        try {
+            captureWorker.terminate();
+        } catch {
+            // Ignore worker termination errors
+        }
+        captureWorker = null;
+    }
+    if (captureWorkerUrl) {
+        try {
+            URL.revokeObjectURL(captureWorkerUrl);
+        } catch {
+            // Ignore revoke errors
+        }
+        captureWorkerUrl = null;
+    }
+    if (activeFrameReader) {
+        const reader = activeFrameReader;
+        activeFrameReader = null;
+        try {
+            void reader.cancel().catch(() => {});
+        } catch {
+            // Ignore reader cancel errors
+        }
+    }
+
+    trackProcessorActive = false;
+    trackProcessorFrameCount = 0;
     frameInFlight = false;
+    lastFrameSentMs = 0;
     activeWatchedStreamKey = null;
     attachedMediaStreamId = null;
 
@@ -334,6 +374,7 @@ function stopStreamCapture() {
         hiddenStreamVideo = null;
     }
     captureCanvas = null;
+    offscreenCaptureCanvas = null;
 }
 
 function getMediaStreamForId(streamId: string): MediaStream | null {
@@ -444,7 +485,200 @@ function isMirroredSelfVideo(video: HTMLVideoElement): boolean {
     return false;
 }
 
-function resolveStreamVideoElement(streamKey: string): HTMLVideoElement | null {
+function sendEncodedBlob(blob: Blob | null, sessionId: number) {
+    if (
+        !blob ||
+        sessionId !== captureSessionId ||
+        !ws ||
+        ws.readyState !== WebSocket.OPEN ||
+        !activeWatchedStreamKey
+    ) {
+        frameInFlight = false;
+        return;
+    }
+    blob.arrayBuffer()
+        .then(buf => {
+            if (
+                sessionId === captureSessionId &&
+                ws &&
+                ws.readyState === WebSocket.OPEN &&
+                activeWatchedStreamKey &&
+                ws.bufferedAmount < STREAM_MAX_BUFFERED_BYTES
+            ) {
+                ws.send(buf);
+            }
+        })
+        .catch(() => {})
+        .finally(() => {
+            frameInFlight = false;
+        });
+}
+
+function encodeAndSendSource(
+    source: any,
+    srcW: number,
+    srcH: number,
+    sessionId: number,
+    onDrawn?: () => void
+) {
+    if (sessionId !== captureSessionId || !activeWatchedStreamKey) {
+        onDrawn?.();
+        return;
+    }
+
+    const scale = Math.min(1, STREAM_MAX_WIDTH / srcW, STREAM_MAX_HEIGHT / srcH);
+    const dstW = Math.max(2, Math.round(srcW * scale));
+    const dstH = Math.max(2, Math.round(srcH * scale));
+    frameInFlight = true;
+
+    const OffscreenCanvasCtor = (globalThis as any).OffscreenCanvas;
+    if (typeof OffscreenCanvasCtor === "function") {
+        try {
+            if (!offscreenCaptureCanvas) {
+                offscreenCaptureCanvas = new OffscreenCanvasCtor(dstW, dstH);
+            }
+            if (offscreenCaptureCanvas.width !== dstW || offscreenCaptureCanvas.height !== dstH) {
+                offscreenCaptureCanvas.width = dstW;
+                offscreenCaptureCanvas.height = dstH;
+            }
+            const octx = offscreenCaptureCanvas.getContext("2d");
+            if (octx && typeof offscreenCaptureCanvas.convertToBlob === "function") {
+                try {
+                    octx.drawImage(source, 0, 0, dstW, dstH);
+                } finally {
+                    onDrawn?.();
+                }
+                Promise.resolve(
+                    offscreenCaptureCanvas.convertToBlob({
+                        type: "image/jpeg",
+                        quality: STREAM_JPEG_QUALITY
+                    })
+                )
+                    .then((blob: Blob) => sendEncodedBlob(blob, sessionId))
+                    .catch(() => {
+                        frameInFlight = false;
+                    });
+                return;
+            }
+        } catch {
+            // Fall through to HTMLCanvasElement fallback
+        }
+    }
+
+    try {
+        if (!captureCanvas) {
+            captureCanvas = document.createElement("canvas");
+        }
+        if (captureCanvas.width !== dstW || captureCanvas.height !== dstH) {
+            captureCanvas.width = dstW;
+            captureCanvas.height = dstH;
+        }
+        const ctx = captureCanvas.getContext("2d");
+        if (!ctx) {
+            onDrawn?.();
+            frameInFlight = false;
+            return;
+        }
+        try {
+            ctx.drawImage(source, 0, 0, dstW, dstH);
+        } finally {
+            onDrawn?.();
+        }
+        captureCanvas.toBlob(
+            blob => sendEncodedBlob(blob, sessionId),
+            "image/jpeg",
+            STREAM_JPEG_QUALITY
+        );
+    } catch {
+        onDrawn?.();
+        frameInFlight = false;
+    }
+}
+
+function startTrackProcessor(stream: MediaStream, sessionId: number): boolean {
+    const TrackProcessor = (window as any)?.MediaStreamTrackProcessor;
+    const track = stream.getVideoTracks?.()[0];
+    if (typeof TrackProcessor !== "function" || !track) {
+        return false;
+    }
+
+    try {
+        if (activeFrameReader) {
+            const oldReader = activeFrameReader;
+            activeFrameReader = null;
+            void oldReader.cancel().catch(() => {});
+        }
+
+        const processor = new TrackProcessor({ track });
+        const reader = processor.readable.getReader();
+        activeFrameReader = reader;
+        trackProcessorActive = true;
+        trackProcessorFrameCount = 0;
+
+        void (async () => {
+            try {
+                while (sessionId === captureSessionId && !stopped && activeWatchedStreamKey) {
+                    const result = await reader.read();
+                    if (result.done || !result.value) break;
+                    const frame = result.value;
+                    let closed = false;
+                    const closeFrame = () => {
+                        if (!closed) {
+                            closed = true;
+                            try {
+                                frame.close();
+                            } catch {
+                                // Ignore close errors
+                            }
+                        }
+                    };
+
+                    try {
+                        trackProcessorFrameCount++;
+                        const now = performance.now();
+                        if (
+                            sessionId !== captureSessionId ||
+                            stopped ||
+                            !activeWatchedStreamKey ||
+                            !ws ||
+                            ws.readyState !== WebSocket.OPEN ||
+                            frameInFlight ||
+                            ws.bufferedAmount >= STREAM_MAX_BUFFERED_BYTES ||
+                            (now - lastFrameSentMs) < STREAM_INTERVAL_MS
+                        ) {
+                            closeFrame();
+                            continue;
+                        }
+                        const srcW = Number(frame.displayWidth || frame.codedWidth || 0);
+                        const srcH = Number(frame.displayHeight || frame.codedHeight || 0);
+                        if (srcW < 64 || srcH < 36) {
+                            closeFrame();
+                            continue;
+                        }
+                        lastFrameSentMs = now;
+                        encodeAndSendSource(frame, srcW, srcH, sessionId, closeFrame);
+                    } finally {
+                        closeFrame();
+                    }
+                }
+            } catch {
+                // Reader ended or cancelled
+            } finally {
+                if (activeFrameReader === reader) {
+                    activeFrameReader = null;
+                    trackProcessorActive = false;
+                }
+            }
+        })();
+
+        return true;
+    } catch {
+        trackProcessorActive = false;
+        return false;
+    }
+}
+
+function ensureStreamLeaseAttached(streamKey: string, sessionId: number) {
     try {
         const parsed = parseStreamKey(streamKey) ?? findStreamObject(streamKey);
         const ownerId = parsed?.ownerId ? String(parsed.ownerId) : "";
@@ -455,58 +689,75 @@ function resolveStreamVideoElement(streamKey: string): HTMLVideoElement | null {
             : null;
         const videoStreamId = rawStreamId != null ? String(rawStreamId) : null;
 
-        if (videoStreamId) {
-            if (attachedMediaStreamId !== videoStreamId || !hiddenStreamVideo || !hiddenStreamVideo.srcObject) {
-                if (activeStreamLease) {
-                    try {
-                        activeStreamLease.release();
-                    } catch {
-                        // Ignore
-                    }
-                    activeStreamLease = null;
+        if (!videoStreamId) return;
+
+        if (attachedMediaStreamId !== videoStreamId || !activeStreamLease || !hiddenStreamVideo || !hiddenStreamVideo.srcObject) {
+            if (activeFrameReader) {
+                const prevReader = activeFrameReader;
+                activeFrameReader = null;
+                void prevReader.cancel().catch(() => {});
+            }
+            trackProcessorActive = false;
+            trackProcessorFrameCount = 0;
+
+            if (activeStreamLease) {
+                try {
+                    activeStreamLease.release();
+                } catch {
+                    // Ignore
                 }
-
-                const lease = acquireStreamLease(videoStreamId);
-                if (lease) {
-                    if (!hiddenStreamVideo) {
-                        hiddenStreamVideo = document.createElement("video");
-                        hiddenStreamVideo.muted = true;
-                        hiddenStreamVideo.autoplay = true;
-                        hiddenStreamVideo.playsInline = true;
-                        hiddenStreamVideo.style.cssText =
-                            "position: fixed; left: 0; top: 0; width: 2px; height: 2px; opacity: 0.001; pointer-events: none; z-index: -1;";
-                        hiddenStreamVideo.addEventListener("pause", () => {
-                            if (activeWatchedStreamKey && hiddenStreamVideo) {
-                                void hiddenStreamVideo.play().catch(() => {});
-                            }
-                        });
-                        document.body?.appendChild(hiddenStreamVideo);
-                    }
-
-                    activeStreamLease = lease;
-                    attachedMediaStreamId = videoStreamId;
-                    hiddenStreamVideo.srcObject = lease.stream;
-                    void hiddenStreamVideo.play().catch(() => {});
-
-                    try {
-                        FluxDispatcher.dispatch({
-                            type: "VIDEO_SIZE_UPDATE",
-                            streamId: videoStreamId,
-                            dimensions: { width: STREAM_MAX_WIDTH, height: STREAM_MAX_HEIGHT },
-                            zoom: 1
-                        });
-                    } catch {
-                        // Ignore dispatch errors
-                    }
-                }
+                activeStreamLease = null;
             }
 
-            if (hiddenStreamVideo && hiddenStreamVideo.readyState >= 2 && hiddenStreamVideo.videoWidth >= 64 && hiddenStreamVideo.videoHeight >= 36) {
-                return hiddenStreamVideo;
+            const lease = acquireStreamLease(videoStreamId);
+            if (lease) {
+                if (!hiddenStreamVideo) {
+                    hiddenStreamVideo = document.createElement("video");
+                    hiddenStreamVideo.muted = true;
+                    hiddenStreamVideo.autoplay = true;
+                    hiddenStreamVideo.playsInline = true;
+                    hiddenStreamVideo.style.cssText =
+                        "position: fixed; left: 0; top: 0; width: 2px; height: 2px; opacity: 0.001; pointer-events: none; z-index: -1;";
+                    hiddenStreamVideo.addEventListener("pause", () => {
+                        if (activeWatchedStreamKey && hiddenStreamVideo) {
+                            void hiddenStreamVideo.play().catch(() => {});
+                        }
+                    });
+                    document.body?.appendChild(hiddenStreamVideo);
+                }
+
+                activeStreamLease = lease;
+                attachedMediaStreamId = videoStreamId;
+                hiddenStreamVideo.srcObject = lease.stream;
+                void hiddenStreamVideo.play().catch(() => {});
+
+                try {
+                    FluxDispatcher.dispatch({
+                        type: "VIDEO_SIZE_UPDATE",
+                        streamId: videoStreamId,
+                        dimensions: { width: STREAM_MAX_WIDTH, height: STREAM_MAX_HEIGHT },
+                        zoom: 1
+                    });
+                } catch {
+                    // Ignore dispatch errors
+                }
+
+                startTrackProcessor(lease.stream, sessionId);
             }
         }
     } catch {
-        // Fall through to DOM scan
+        // Ignore transient store/lease lookup errors
+    }
+}
+
+function findFallbackVideoElement(): HTMLVideoElement | null {
+    if (
+        hiddenStreamVideo &&
+        hiddenStreamVideo.readyState >= 2 &&
+        hiddenStreamVideo.videoWidth >= 64 &&
+        hiddenStreamVideo.videoHeight >= 36
+    ) {
+        return hiddenStreamVideo;
     }
 
     try {
@@ -529,6 +780,30 @@ function resolveStreamVideoElement(streamKey: string): HTMLVideoElement | null {
     } catch {
         return null;
     }
+}
+
+function captureTick(sessionId: number) {
+    if (sessionId !== captureSessionId || stopped || !activeWatchedStreamKey) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+    ensureStreamLeaseAttached(activeWatchedStreamKey, sessionId);
+
+    if (trackProcessorActive && trackProcessorFrameCount > 0) return;
+
+    const now = performance.now();
+    if (
+        frameInFlight ||
+        ws.bufferedAmount >= STREAM_MAX_BUFFERED_BYTES ||
+        (now - lastFrameSentMs) < STREAM_INTERVAL_MS
+    ) {
+        return;
+    }
+
+    const videoEl = findFallbackVideoElement();
+    if (!videoEl || videoEl.videoWidth <= 0 || videoEl.videoHeight <= 0) return;
+
+    lastFrameSentMs = now;
+    encodeAndSendSource(videoEl, videoEl.videoWidth, videoEl.videoHeight, sessionId);
 }
 
 function findStreamObject(streamKey: string): any {
@@ -578,6 +853,7 @@ function startStreamCapture(streamKey: string) {
     stopStreamCapture();
     if (!streamKey) return;
 
+    const sessionId = captureSessionId;
     activeWatchedStreamKey = streamKey;
 
     try {
@@ -606,59 +882,26 @@ function startStreamCapture(streamKey: string) {
         console.warn("[PulseDeckBridge] watchStream failed:", err);
     }
 
-    captureCanvas = document.createElement("canvas");
-    const ctx = captureCanvas.getContext("2d");
-    if (!ctx) {
-        stopStreamCapture();
-        return;
+    captureTick(sessionId);
+
+    try {
+        const workerCode = `setInterval(() => postMessage(0), ${STREAM_INTERVAL_MS});`;
+        const blob = new Blob([workerCode], { type: "application/javascript" });
+        captureWorkerUrl = URL.createObjectURL(blob);
+        captureWorker = new Worker(captureWorkerUrl);
+        captureWorker.onmessage = () => captureTick(sessionId);
+        captureWorker.onerror = () => {
+            if (captureWorker) {
+                try { captureWorker.terminate(); } catch {}
+                captureWorker = null;
+            }
+            if (captureTimer === null && sessionId === captureSessionId && activeWatchedStreamKey) {
+                captureTimer = window.setInterval(() => captureTick(sessionId), STREAM_INTERVAL_MS);
+            }
+        };
+    } catch {
+        captureTimer = window.setInterval(() => captureTick(sessionId), STREAM_INTERVAL_MS);
     }
-
-    captureTimer = window.setInterval(() => {
-        if (stopped || !activeWatchedStreamKey) return;
-        if (!ws || ws.readyState !== WebSocket.OPEN) return;
-        if (frameInFlight || ws.bufferedAmount >= STREAM_MAX_BUFFERED_BYTES) return;
-
-        const videoEl = resolveStreamVideoElement(activeWatchedStreamKey);
-        if (!videoEl || videoEl.videoWidth <= 0 || videoEl.videoHeight <= 0 || !captureCanvas) return;
-
-        const srcW = videoEl.videoWidth;
-        const srcH = videoEl.videoHeight;
-        const scale = Math.min(1, STREAM_MAX_WIDTH / srcW, STREAM_MAX_HEIGHT / srcH);
-        const dstW = Math.max(2, Math.round(srcW * scale));
-        const dstH = Math.max(2, Math.round(srcH * scale));
-
-        if (captureCanvas.width !== dstW || captureCanvas.height !== dstH) {
-            captureCanvas.width = dstW;
-            captureCanvas.height = dstH;
-        }
-
-        try {
-            ctx.drawImage(videoEl, 0, 0, dstW, dstH);
-            frameInFlight = true;
-            captureCanvas.toBlob(
-                blob => {
-                    if (!blob || !ws || ws.readyState !== WebSocket.OPEN || !activeWatchedStreamKey) {
-                        frameInFlight = false;
-                        return;
-                    }
-                    blob.arrayBuffer()
-                        .then(buf => {
-                            if (ws && ws.readyState === WebSocket.OPEN && activeWatchedStreamKey && ws.bufferedAmount < STREAM_MAX_BUFFERED_BYTES) {
-                                ws.send(buf);
-                            }
-                        })
-                        .catch(() => {})
-                        .finally(() => {
-                            frameInFlight = false;
-                        });
-                },
-                "image/jpeg",
-                0.72
-            );
-        } catch {
-            frameInFlight = false;
-        }
-    }, STREAM_INTERVAL_MS);
 }
 
 function buildStatePayload() {
@@ -888,6 +1131,12 @@ const FLUX_EVENTS = [
     "SOUNDBOARD_SOUNDS_RECEIVED"
 ];
 
+const onRtcConnectionVideo = () => {
+    if (activeWatchedStreamKey) {
+        captureTick(captureSessionId);
+    }
+};
+
 export default definePlugin({
     name: "PulseDeckBridge",
     description: "Bridges Discord voice, camera, screen share, and soundboard controls to the local PulseDeck Companion daemon.",
@@ -899,6 +1148,7 @@ export default definePlugin({
         for (const ev of FLUX_EVENTS) {
             FluxDispatcher.subscribe(ev, pushState);
         }
+        FluxDispatcher.subscribe("RTC_CONNECTION_VIDEO", onRtcConnectionVideo);
         syncTimer = window.setInterval(pushState, 2000);
     },
 
@@ -908,6 +1158,7 @@ export default definePlugin({
         for (const ev of FLUX_EVENTS) {
             FluxDispatcher.unsubscribe(ev, pushState);
         }
+        FluxDispatcher.unsubscribe("RTC_CONNECTION_VIDEO", onRtcConnectionVideo);
         if (syncTimer !== null) {
             clearInterval(syncTimer);
             syncTimer = null;

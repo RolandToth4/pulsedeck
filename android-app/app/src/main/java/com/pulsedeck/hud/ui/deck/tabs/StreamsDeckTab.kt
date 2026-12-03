@@ -30,7 +30,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,6 +58,8 @@ import com.pulsedeck.hud.ui.theme.TextPassiveDim
 import com.pulsedeck.hud.ui.theme.TextPassiveHigh
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.withContext
 
 private val StreamDangerRed = Color(0xFFED4245)
@@ -85,23 +86,27 @@ fun StreamsDeckTab(
             ?.ownerName
             ?: "User"
 
-        val frameBytes = streamFrameFlow?.collectAsState()?.value
         var currentBitmap by remember(watchingStreamKey) { mutableStateOf<ImageBitmap?>(null) }
         var showStopOverlay by remember(watchingStreamKey) { mutableStateOf(false) }
 
-        LaunchedEffect(frameBytes) {
-            if (frameBytes != null && frameBytes.isNotEmpty()) {
-                val decoded = withContext(Dispatchers.Default) {
-                    try {
-                        BitmapFactory.decodeByteArray(frameBytes, 0, frameBytes.size)?.asImageBitmap()
-                    } catch (_: Exception) {
-                        null
+        LaunchedEffect(watchingStreamKey, streamFrameFlow) {
+            streamFrameFlow
+                ?.filterNotNull()
+                ?.conflate()
+                ?.collect { bytes ->
+                    if (bytes.isNotEmpty()) {
+                        val decoded = withContext(Dispatchers.Default) {
+                            try {
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                            } catch (_: Exception) {
+                                null
+                            }
+                        }
+                        if (decoded != null) {
+                            currentBitmap = decoded
+                        }
                     }
                 }
-                if (decoded != null) {
-                    currentBitmap = decoded
-                }
-            }
         }
 
         Box(
