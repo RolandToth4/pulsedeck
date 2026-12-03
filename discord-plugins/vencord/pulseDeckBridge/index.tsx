@@ -178,24 +178,84 @@ function clickStreamButtonInDom(isStop: boolean): boolean {
     return false;
 }
 
-function getRawActiveStreams(channelId: string | null): any[] {
+function getRawActiveStreams(channelId: string | null, guildId: string | null): any[] {
     if (!channelId) return [];
+
+    const byOwner = new Map<string, any>();
+    const pushItem = (s: any) => {
+        const ownerId = String(s?.ownerId ?? s?.userId ?? "");
+        if (!ownerId) return;
+        const ch = String(s?.channelId ?? channelId);
+        if (ch !== String(channelId)) return;
+        if (!byOwner.has(ownerId)) {
+            byOwner.set(ownerId, s);
+        }
+    };
+
     try {
-        const forChannel = ApplicationStreamingStore?.getAllActiveStreamsForChannel?.(channelId);
-        if (Array.isArray(forChannel) && forChannel.length > 0) {
-            return forChannel;
-        }
-        const all = ApplicationStreamingStore?.getAllActiveStreams?.();
-        if (Array.isArray(all)) {
-            return all.filter((s: any) => String(s?.channelId ?? "") === String(channelId));
-        }
-        if (all && typeof all.values === "function") {
-            return Array.from(all.values()).filter((s: any) => String(s?.channelId ?? "") === String(channelId));
+        const forChannel = ApplicationStreamingStore?.getAllApplicationStreamsForChannel?.(channelId)
+            ?? ApplicationStreamingStore?.getAllActiveStreamsForChannel?.(channelId);
+        if (Array.isArray(forChannel)) {
+            for (const s of forChannel) pushItem(s);
+        } else if (forChannel && typeof forChannel.values === "function") {
+            for (const s of forChannel.values()) pushItem(s);
         }
     } catch {
         // Ignore store access errors
     }
-    return [];
+
+    try {
+        const all = ApplicationStreamingStore?.getAllActiveStreams?.();
+        if (Array.isArray(all)) {
+            for (const s of all) pushItem(s);
+        } else if (all && typeof all.values === "function") {
+            for (const s of all.values()) pushItem(s);
+        }
+    } catch {
+        // Ignore store access errors
+    }
+
+    try {
+        const voiceStates = VoiceStateStore?.getVoiceStatesForChannel?.(channelId);
+        const entries: any[] = voiceStates
+            ? (typeof voiceStates.values === "function"
+                ? Array.from(voiceStates.values())
+                : Object.values(voiceStates))
+            : [];
+
+        for (const vs of entries) {
+            if (!vs?.selfStream) continue;
+            const uid = String(vs?.userId ?? "");
+            if (!uid || byOwner.has(uid)) continue;
+
+            let streamObj: any = null;
+            try {
+                streamObj = ApplicationStreamingStore?.getStreamForUser?.(uid, guildId ?? undefined)
+                    ?? ApplicationStreamingStore?.getStreamerActiveStreamMetadata?.(uid);
+            } catch {
+                streamObj = null;
+            }
+            if (streamObj) {
+                pushItem({
+                    ...streamObj,
+                    ownerId: streamObj.ownerId ?? uid,
+                    channelId: streamObj.channelId ?? channelId,
+                    guildId: streamObj.guildId ?? guildId ?? null
+                });
+            } else {
+                pushItem({
+                    streamType: guildId ? "guild" : "call",
+                    guildId: guildId ?? null,
+                    channelId,
+                    ownerId: uid
+                });
+            }
+        }
+    } catch {
+        // Ignore voice state access errors
+    }
+
+    return Array.from(byOwner.values());
 }
 
 function getOtherActiveStreams(
@@ -208,7 +268,7 @@ function getOtherActiveStreams(
     const results: ActiveStreamEntry[] = [];
     const seen = new Set<string>();
 
-    for (const s of getRawActiveStreams(channelId)) {
+    for (const s of getRawActiveStreams(channelId, guildId)) {
         const ownerId = String(s?.ownerId ?? "");
         if (!ownerId || (currentUserId && ownerId === String(currentUserId))) continue;
 
@@ -341,7 +401,10 @@ function resolveStreamVideoElement(streamKey: string): HTMLVideoElement | null {
 
 function findStreamObject(streamKey: string): any {
     const channelId = SelectedChannelStore?.getVoiceChannelId?.();
-    const candidates = getRawActiveStreams(channelId);
+    const channel = channelId ? ChannelStore?.getChannel?.(channelId) : null;
+    const guildId = channel?.guild_id ?? null;
+
+    const candidates = getRawActiveStreams(channelId ?? null, guildId);
     for (const s of candidates) {
         if (encodeStreamKey(s, s?.ownerId) === streamKey) {
             return s;
@@ -350,10 +413,22 @@ function findStreamObject(streamKey: string): any {
 
     const parts = streamKey.split(":");
     if (parts[0] === "guild" && parts.length >= 4) {
-        return { streamKey, guildId: parts[1], channelId: parts[2], ownerId: parts[3] };
+        try {
+            const found = ApplicationStreamingStore?.getStreamForUser?.(parts[3], parts[1]);
+            if (found) return found;
+        } catch {
+            // Ignore
+        }
+        return { streamType: "guild", streamKey, guildId: parts[1], channelId: parts[2], ownerId: parts[3] };
     }
     if (parts[0] === "call" && parts.length >= 3) {
-        return { streamKey, guildId: null, channelId: parts[1], ownerId: parts[2] };
+        try {
+            const found = ApplicationStreamingStore?.getStreamForUser?.(parts[2]);
+            if (found) return found;
+        } catch {
+            // Ignore
+        }
+        return { streamType: "call", streamKey, guildId: null, channelId: parts[1], ownerId: parts[2] };
     }
     return null;
 }
