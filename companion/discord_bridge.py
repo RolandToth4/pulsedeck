@@ -37,7 +37,9 @@ class DiscordBridgeServer:
             self._ws_handler,
             self.host,
             self.port,
+            compression=None,
             max_size=4 * 1024 * 1024,
+            write_limit=512 * 1024,
         )
 
     async def stop(self):

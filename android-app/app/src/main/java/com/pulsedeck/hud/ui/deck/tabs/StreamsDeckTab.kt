@@ -1,5 +1,6 @@
 package com.pulsedeck.hud.ui.deck.tabs
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -97,7 +98,10 @@ fun StreamsDeckTab(
                     if (bytes.isNotEmpty()) {
                         val decoded = withContext(Dispatchers.Default) {
                             try {
-                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                                val opts = BitmapFactory.Options().apply {
+                                    inPreferredConfig = Bitmap.Config.RGB_565
+                                }
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
                             } catch (_: Exception) {
                                 null
                             }

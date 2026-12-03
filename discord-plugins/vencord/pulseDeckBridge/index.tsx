@@ -30,9 +30,9 @@ const stopStreamFn = findByCodeLazy("STREAM_STOP");
 const BRIDGE_URL = "ws://127.0.0.1:4243";
 const STREAM_MAX_WIDTH = 1280;
 const STREAM_MAX_HEIGHT = 720;
-const STREAM_INTERVAL_MS = 40;
-const STREAM_JPEG_QUALITY = 0.65;
-const STREAM_MAX_BUFFERED_BYTES = 262144;
+const STREAM_INTERVAL_MS = 28;
+const STREAM_JPEG_QUALITY = 0.72;
+const STREAM_MAX_BUFFERED_BYTES = 524288;
 
 let ws: WebSocket | null = null;
 let reconnectTimer: number | null = null;
@@ -541,7 +541,8 @@ function encodeAndSendSource(
                 offscreenCaptureCanvas.width = dstW;
                 offscreenCaptureCanvas.height = dstH;
             }
-            const octx = offscreenCaptureCanvas.getContext("2d");
+            const octx = offscreenCaptureCanvas.getContext("2d", { alpha: false, desynchronized: true })
+                ?? offscreenCaptureCanvas.getContext("2d");
             if (octx && typeof offscreenCaptureCanvas.convertToBlob === "function") {
                 try {
                     octx.drawImage(source, 0, 0, dstW, dstH);
@@ -573,7 +574,8 @@ function encodeAndSendSource(
             captureCanvas.width = dstW;
             captureCanvas.height = dstH;
         }
-        const ctx = captureCanvas.getContext("2d");
+        const ctx = captureCanvas.getContext("2d", { alpha: false, desynchronized: true })
+            ?? captureCanvas.getContext("2d");
         if (!ctx) {
             onDrawn?.();
             frameInFlight = false;
