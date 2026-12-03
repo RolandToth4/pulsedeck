@@ -405,6 +405,7 @@ class HardwareMonitor:
             "ram_used_gb": round((vmem.total - vmem.available) / (1024 ** 3), 1),
             "ram_total_gb": round(vmem.total / (1024 ** 3), 1),
             "ram_percent": round(vmem.percent, 1),
+            "ram_temp": 0.0,
             "pagefile_used_gb": round(swap.used / (1024 ** 3), 2),
             "pagefile_total_gb": round(swap.total / (1024 ** 3), 2),
             "pagefile_percent": round(swap.percent, 1),
@@ -412,6 +413,20 @@ class HardwareMonitor:
 
         mahm_sensors = self.mahm.read_sensors()
         if mahm_sensors:
+            ram_keys = (
+                "ram temperature",
+                "dimm temperature",
+                "dimm1 temperature",
+                "dram temperature",
+                "memory module temperature",
+            )
+            max_ram_temp = 0.0
+            for k, v in mahm_sensors.items():
+                if k.lower() in ram_keys and _is_valid_val(v) and 0.0 < v < 120.0:
+                    if v > max_ram_temp:
+                        max_ram_temp = v
+            if max_ram_temp > 0.0:
+                mem_data["ram_temp"] = round(max_ram_temp, 1)
             cpu_temp = mahm_sensors.get("CPU temperature", mahm_sensors.get("CPU1 temperature"))
             if _is_valid_val(cpu_temp):
                 cpu_data["package_temp"] = round(cpu_temp, 1)

@@ -22,6 +22,12 @@ data class DiscordSound(
     @SerializedName("guild_id") val guildId: String = ""
 )
 
+data class DiscordStream(
+    @SerializedName("stream_key") val streamKey: String = "",
+    @SerializedName("owner_id") val ownerId: String = "",
+    @SerializedName("owner_name") val ownerName: String = ""
+)
+
 data class DiscordData(
     @SerializedName("connected") val connected: Boolean = false,
     @SerializedName("in_voice") val inVoice: Boolean = false,
@@ -31,7 +37,8 @@ data class DiscordData(
     @SerializedName("self_deaf") val selfDeaf: Boolean = false,
     @SerializedName("video_enabled") val videoEnabled: Boolean = false,
     @SerializedName("streaming") val streaming: Boolean = false,
-    @SerializedName("soundboard") val soundboard: List<DiscordSound> = emptyList()
+    @SerializedName("soundboard") val soundboard: List<DiscordSound> = emptyList(),
+    @SerializedName("active_streams") val activeStreams: List<DiscordStream> = emptyList()
 )
 
 // ==========================================
@@ -93,6 +100,7 @@ data class MemoryData(
     @SerializedName("ram_used_gb") val ramUsedGb: Float = 0f,
     @SerializedName("ram_total_gb") val ramTotalGb: Float = 0f,
     @SerializedName("ram_percent") val ramPercent: Float = 0f,
+    @SerializedName("ram_temp") val ramTemp: Float = 0f,
     @SerializedName("pagefile_used_gb") val pagefileUsedGb: Float = 0f,
     @SerializedName("pagefile_total_gb") val pagefileTotalGb: Float = 0f,
     @SerializedName("pagefile_percent") val pagefilePercent: Float = 0f

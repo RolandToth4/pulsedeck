@@ -17,6 +17,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import java.util.concurrent.TimeUnit
 
 class PcWebSocketClient(
@@ -49,6 +50,9 @@ class PcWebSocketClient(
     private val _albumArtBase64 = MutableStateFlow<String?>(null)
     val albumArtBase64: StateFlow<String?> = _albumArtBase64.asStateFlow()
 
+    private val _streamFrameBytes = MutableStateFlow<ByteArray?>(null)
+    val streamFrameBytes: StateFlow<ByteArray?> = _streamFrameBytes.asStateFlow()
+
     private var lastArtId: String? = null
 
     fun isTargeting(host: String, port: Int): Boolean {
@@ -78,6 +82,7 @@ class PcWebSocketClient(
         webSocket = null
         _isConnected.value = false
         _latencyMs.value = -1L
+        _streamFrameBytes.value = null
     }
 
     private fun initiateConnection(token: Long) {
@@ -100,6 +105,11 @@ class PcWebSocketClient(
                 handleIncomingMessage(text)
             }
 
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (token != connectionToken) return
+                _streamFrameBytes.value = bytes.toByteArray()
+            }
+
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 if (token != connectionToken) return
                 _isConnected.value = false
@@ -108,12 +118,14 @@ class PcWebSocketClient(
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (token != connectionToken) return
                 _isConnected.value = false
+                _streamFrameBytes.value = null
                 triggerReconnect(token)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (token != connectionToken) return
                 _isConnected.value = false
+                _streamFrameBytes.value = null
                 triggerReconnect(token)
             }
         })
@@ -175,10 +187,19 @@ class PcWebSocketClient(
         webSocket?.send(gson.toJson(map))
     }
 
-    fun sendDiscordCommand(command: String, soundId: String? = null, guildId: String? = null) {
+    fun sendDiscordCommand(
+        command: String,
+        soundId: String? = null,
+        guildId: String? = null,
+        streamKey: String? = null
+    ) {
+        if (command == "stop_watch_stream" || command == "watch_stream") {
+            _streamFrameBytes.value = null
+        }
         val map = mutableMapOf<String, Any>("action" to "discord", "command" to command)
         if (soundId != null) map["sound_id"] = soundId
         if (guildId != null) map["guild_id"] = guildId
+        if (streamKey != null) map["stream_key"] = streamKey
         webSocket?.send(gson.toJson(map))
     }
 

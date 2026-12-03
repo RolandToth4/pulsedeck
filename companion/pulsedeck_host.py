@@ -93,6 +93,8 @@ class PulseDeckDaemon:
         self.port = port
         self.connected_clients: Set[Any] = set()
         self.client_rates: Dict[Any, int] = {}
+        self.stream_watchers: Set[Any] = set()
+        self._stream_sending: Set[Any] = set()
 
         self.os_type, self.os_name = detect_os_info()
         self.rtss = FPSReader(history_size=120)
@@ -100,6 +102,7 @@ class PulseDeckDaemon:
         self.media = MediaService()
         self.nightlight = NightLightMonitor()
         self.discord = DiscordBridgeServer("127.0.0.1", 4243)
+        self.discord.on_stream_frame = self._forward_stream_frame
 
         self.is_running = False
         self.base_rate_hz = DEFAULT_RATE_HZ
@@ -148,7 +151,12 @@ class PulseDeckDaemon:
                 cmd = msg.get("command", "")
                 sound_id = msg.get("sound_id")
                 guild_id = msg.get("guild_id")
-                success = await self.discord.send_command(cmd, sound_id, guild_id)
+                stream_key = msg.get("stream_key")
+                if cmd == "watch_stream":
+                    self.stream_watchers.add(websocket)
+                elif cmd == "stop_watch_stream":
+                    self.stream_watchers.discard(websocket)
+                success = await self.discord.send_command(cmd, sound_id, guild_id, stream_key)
                 await websocket.send(json.dumps({
                     "type": "discord_ack",
                     "command": cmd,
@@ -178,9 +186,31 @@ class PulseDeckDaemon:
         except Exception:
             pass
 
+    async def _send_frame_to_client(self, websocket, frame_bytes: bytes):
+        self._stream_sending.add(websocket)
+        try:
+            await websocket.send(frame_bytes)
+        except Exception:
+            await self.unregister(websocket)
+        finally:
+            self._stream_sending.discard(websocket)
+
+    async def _forward_stream_frame(self, frame_bytes: bytes):
+        if not self.stream_watchers:
+            return
+        for ws in list(self.stream_watchers):
+            if ws in self._stream_sending or ws not in self.connected_clients:
+                continue
+            asyncio.create_task(self._send_frame_to_client(ws, frame_bytes))
+
     async def unregister(self, websocket):
         self.connected_clients.discard(websocket)
         self.client_rates.pop(websocket, None)
+        was_watching = websocket in self.stream_watchers
+        self.stream_watchers.discard(websocket)
+        self._stream_sending.discard(websocket)
+        if was_watching and not self.stream_watchers:
+            await self.discord.send_command("stop_watch_stream")
         client_ip = websocket.remote_address[0] if websocket.remote_address else "Unknown"
         print(f"[PULSEDECK] Client disconnected: {client_ip} (Remaining: {len(self.connected_clients)})")
 

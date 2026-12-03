@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
@@ -52,6 +53,7 @@ class OledPreservationEngine(
     val ambientColor: StateFlow<Color?> = _ambientColor.asStateFlow()
 
     private val lastInteractionTime = AtomicLong(System.currentTimeMillis())
+    private val passiveModeLocked = AtomicBoolean(false)
     private var lastArtBase64: String? = null
 
     var driftRadiusPx: Float = driftRadiusPx
@@ -78,6 +80,15 @@ class OledPreservationEngine(
         _driftOffset.value = IntOffset.Zero
         _topEdgeDriftOffset.value = IntOffset.Zero
         _bottomEdgeDriftOffset.value = IntOffset.Zero
+    }
+
+    fun setPassiveModeLocked(locked: Boolean) {
+        passiveModeLocked.set(locked)
+        lastInteractionTime.set(System.currentTimeMillis())
+        if (locked && _mode.value != OledMode.ACTIVE) {
+            _mode.value = OledMode.ACTIVE
+            resetDriftOffsets()
+        }
     }
 
     fun onUserInteraction() {
@@ -131,7 +142,7 @@ class OledPreservationEngine(
             while (isActive) {
                 delay(1000)
                 val now = System.currentTimeMillis()
-                val idle = (now - lastInteractionTime.get()) > (activeCooldownSec * 1000L)
+                val idle = !passiveModeLocked.get() && (now - lastInteractionTime.get()) > (activeCooldownSec * 1000L)
 
                 if (idle) {
                     if (_mode.value != OledMode.PASSIVE) {

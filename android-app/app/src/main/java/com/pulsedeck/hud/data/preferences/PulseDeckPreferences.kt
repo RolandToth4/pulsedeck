@@ -71,6 +71,10 @@ class PulseDeckPreferences(context: Context) {
         get() = prefs.getBoolean("show_passive_media_pill", true)
         set(value) = prefs.edit().putBoolean("show_passive_media_pill", value).apply()
 
+    var floaterScale: Float
+        get() = prefs.getFloat("floater_scale", 1.0f).coerceIn(1.0f, 1.4f)
+        set(value) = prefs.edit().putFloat("floater_scale", value.coerceIn(1.0f, 1.4f)).apply()
+
     var oledDriftEnabled: Boolean
         get() = prefs.getBoolean("oled_drift_enabled", true)
         set(value) = prefs.edit().putBoolean("oled_drift_enabled", value).apply()

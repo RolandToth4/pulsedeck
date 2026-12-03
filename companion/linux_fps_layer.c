@@ -304,7 +304,7 @@ static void record_frame_and_maybe_write(void) {
     pthread_mutex_lock(&g_fps_mutex);
     if (g_last_present_ns != 0) {
         double dt_ms = (double)(now_ns - g_last_present_ns) / 1000000.0;
-        if (dt_ms > 0.2 && dt_ms < 2000.0) {
+        if (dt_ms >= 1.0 && dt_ms < 2000.0) {
             g_frametimes[g_ft_head] = dt_ms;
             g_ft_head = (g_ft_head + 1) % FRAMETIME_CAP;
             if (g_ft_count < FRAMETIME_CAP) {
@@ -354,7 +354,10 @@ static void record_frame_and_maybe_write(void) {
     }
     pthread_mutex_unlock(&g_fps_mutex);
 
-    if (!should_write || fps <= 1.0) return;
+    if (!should_write || fps <= 1.0 || fps > 1000.0) return;
+    if (fps_1pct <= 0.5 || fps_1pct > 1000.0) {
+        fps_1pct = fps * 0.85;
+    }
 
     FILE *f = fopen(g_shm_tmp_path, "w");
     if (!f) return;

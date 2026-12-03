@@ -159,6 +159,7 @@ fun GatewayScreen(
     var showTopBarClock by remember { mutableStateOf(prefs.showTopBarClock) }
     var showTopBarDate by remember { mutableStateOf(prefs.showTopBarDate) }
     var showPassiveMediaPill by remember { mutableStateOf(prefs.showPassiveMediaPill) }
+    var floaterScale by remember { mutableFloatStateOf(prefs.floaterScale.coerceIn(1.0f, 1.4f)) }
 
     var oledDriftEnabled by remember { mutableStateOf(prefs.oledDriftEnabled) }
     val driftInterval by remember { mutableIntStateOf(prefs.oledDriftIntervalSec) }
@@ -400,6 +401,35 @@ fun GatewayScreen(
                     checked = showPassiveMediaPill,
                     onCheckedChange = { showPassiveMediaPill = it },
                     colors = SwitchDefaults.colors(checkedThumbColor = currentAccentColor)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(text = "Floater Size", color = TextActiveHigh, fontSize = 14.sp)
+                    Text(
+                        text = "${kotlin.math.round(floaterScale * 100f).toInt()}%",
+                        color = currentAccentColor,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Text(
+                    text = "Scales top clock and bottom media floaters",
+                    color = TextActiveDim,
+                    fontSize = 11.sp
+                )
+                Slider(
+                    value = floaterScale,
+                    onValueChange = { floaterScale = it.coerceIn(1.0f, 1.4f) },
+                    valueRange = 1.0f..1.4f,
+                    steps = 7,
+                    colors = SliderDefaults.colors(thumbColor = currentAccentColor, activeTrackColor = currentAccentColor)
                 )
             }
         }
@@ -784,6 +814,7 @@ fun GatewayScreen(
                 prefs.showTopBarClock = showTopBarClock
                 prefs.showTopBarDate = showTopBarDate
                 prefs.showPassiveMediaPill = showPassiveMediaPill
+                prefs.floaterScale = floaterScale
                 prefs.oledDriftEnabled = oledDriftEnabled
                 prefs.oledDriftIntervalSec = driftInterval
                 prefs.oledDriftRadiusPx = driftRadius

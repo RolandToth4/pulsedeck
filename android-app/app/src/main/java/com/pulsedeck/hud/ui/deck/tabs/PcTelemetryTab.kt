@@ -40,6 +40,8 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pulsedeck.hud.data.model.PcTelemetry
@@ -125,6 +127,8 @@ fun PcTelemetryTab(
     }
 
     val ramColor = getMemoryPercentColor(ramPct, isPassive)
+    val hasRamTemp = mem.ramTemp.isFinite() && mem.ramTemp > 0f && mem.ramTemp < 120f
+    val ramTempColor = getRamTempColor(mem.ramTemp, isPassive)
     val vramTempColor = getTempColor(
         when {
             gpu.vramTemp > 0f -> gpu.vramTemp
@@ -134,6 +138,8 @@ fun PcTelemetryTab(
         isPassive
     )
     val vramUsageColor = getMemoryPercentColor(vramPct, isPassive)
+    val shortCpuName = remember(cpu.name) { shortenCpuName(cpu.name) }
+    val shortGpuName = remember(gpu.name) { shortenGpuName(gpu.name) }
 
     Row(
         modifier = Modifier
@@ -144,10 +150,23 @@ fun PcTelemetryTab(
     ) {
         // LEFT COLUMN: CPU METRICS
         Column(
-            modifier = Modifier.fillMaxHeight(),
+            modifier = Modifier
+                .fillMaxHeight()
+                .width(if (isPassive) 92.dp else 108.dp),
             verticalArrangement = Arrangement.SpaceEvenly,
             horizontalAlignment = Alignment.Start
         ) {
+            if (!isPassive) {
+                Text(
+                    text = shortCpuName,
+                    color = dimColor,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = fontFamily,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             MetricValueWithUnit("${cpu.packageTemp.toInt()}", "°C", cpuTempColor, fontFamily, isPassive)
             MetricValueWithUnit("${cpu.packagePowerW.toInt()}", "W", neutralColor, fontFamily, isPassive)
             MetricValueWithUnit("${cpu.clockMhz}", "MHz", neutralColor, fontFamily, isPassive)
@@ -162,7 +181,12 @@ fun PcTelemetryTab(
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            val low1Pct = if (fps.active && fps.fps1PercentLow > 0.5f) {
+            val hasValidFps = fps.active && fps.fps.isFinite() && fps.fps > 0.5f && fps.fps <= 1000f
+            val hasValid1Pct = hasValidFps &&
+                fps.fps1PercentLow.isFinite() &&
+                fps.fps1PercentLow > 0.5f &&
+                fps.fps1PercentLow <= 1000f
+            val low1Pct = if (hasValid1Pct) {
                 "${fps.fps1PercentLow.toInt()} FPS 1% LOW"
             } else {
                 "— 1% LOW"
@@ -189,7 +213,7 @@ fun PcTelemetryTab(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            val fpsDisplay = if (fps.active && fps.fps > 0.5f) {
+            val fpsDisplay = if (hasValidFps) {
                 "${fps.fps.toInt()}"
             } else {
                 "—"
@@ -216,6 +240,16 @@ fun PcTelemetryTab(
                 horizontalArrangement = Arrangement.Center
             ) {
                 Text(text = "RAM ", color = dimColor, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                if (hasRamTemp) {
+                    Text(
+                        text = "${mem.ramTemp.toInt()}°C",
+                        color = ramTempColor,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(text = " · ", color = dimColor, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                }
                 Text(
                     text = "${mem.ramUsedGb} GB",
                     color = ramColor,
@@ -244,10 +278,24 @@ fun PcTelemetryTab(
 
         // RIGHT COLUMN: GPU METRICS
         Column(
-            modifier = Modifier.fillMaxHeight(),
+            modifier = Modifier
+                .fillMaxHeight()
+                .width(if (isPassive) 92.dp else 108.dp),
             verticalArrangement = Arrangement.SpaceEvenly,
             horizontalAlignment = Alignment.End
         ) {
+            if (!isPassive) {
+                Text(
+                    text = shortGpuName,
+                    color = dimColor,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = fontFamily,
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             val dispTemp = if (gpu.hotspotTemp > 0f) gpu.hotspotTemp else gpu.coreTemp
             MetricValueWithUnit("${dispTemp.toInt()}", "°C", gpuHotspotColor, fontFamily, isPassive)
             MetricValueWithUnit("${gpu.powerW.toInt()}", "W", neutralColor, fontFamily, isPassive)
@@ -269,7 +317,7 @@ private fun MetricValueWithUnit(
         Text(
             text = value,
             color = color,
-            fontSize = if (isPassive) 20.sp else 24.sp,
+            fontSize = if (isPassive) 20.sp else 21.sp,
             fontWeight = FontWeight.Bold,
             fontFamily = fontFamily
         )
@@ -277,12 +325,85 @@ private fun MetricValueWithUnit(
         Text(
             text = unit,
             color = color.copy(alpha = 0.90f),
-            fontSize = if (isPassive) 11.sp else 13.sp,
+            fontSize = if (isPassive) 11.sp else 12.sp,
             fontWeight = FontWeight.SemiBold,
             fontFamily = fontFamily,
             modifier = Modifier.padding(bottom = 2.dp)
         )
     }
+}
+
+private fun getRamTempColor(tempC: Float, isPassive: Boolean): Color {
+    return when {
+        tempC > 60f -> PureRed
+        tempC > 50f -> WarmAmber
+        isPassive -> TextPassiveHigh
+        else -> PureWhite
+    }
+}
+
+private fun shortenCpuName(raw: String): String {
+    val clean = raw.trim()
+    if (clean.isBlank()) return "CPU"
+
+    Regex("""Ryzen\s+([3579])\s+([A-Za-z0-9]+)""", RegexOption.IGNORE_CASE)
+        .find(clean)
+        ?.let { m -> return "R${m.groupValues[1]} ${m.groupValues[2]}" }
+
+    Regex("""Ultra\s+([3579])[-\s]?([0-9]+[A-Za-z0-9]*)""", RegexOption.IGNORE_CASE)
+        .find(clean)
+        ?.let { m -> return "Ultra ${m.groupValues[1]} ${m.groupValues[2]}" }
+
+    Regex("""\b(i[3579])[-\s]?([0-9]+[A-Za-z0-9]*)\b""", RegexOption.IGNORE_CASE)
+        .find(clean)
+        ?.let { m -> return "${m.groupValues[1].lowercase()} ${m.groupValues[2]}" }
+
+    return clean
+        .replace(Regex("""\(R\)|\(TM\)""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""\b(AMD|Intel|Core|Processor|\d+-Core|Gen)\b""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""@\s*[0-9.]+\s*GHz""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""\s+"""), " ")
+        .trim()
+        .ifBlank { "CPU" }
+}
+
+private fun shortenGpuName(raw: String): String {
+    val clean = raw.trim()
+    if (clean.isBlank()) return "GPU"
+
+    Regex("""\b(RTX|GTX)\s+(\d{3,4}(?:\s+(?:Ti\s+SUPER|Ti|SUPER))?)""", RegexOption.IGNORE_CASE)
+        .find(clean)
+        ?.let { m ->
+            val prefix = m.groupValues[1].uppercase()
+            val model = m.groupValues[2].replace(Regex("""\s+"""), " ").trim()
+            return "$prefix $model"
+        }
+
+    Regex("""\[Radeon\s+([^/\]]+?)\s*/\s*([^\]]+)\]""", RegexOption.IGNORE_CASE)
+        .find(clean)
+        ?.let { m ->
+            val first = m.groupValues[1].trim()
+            val second = m.groupValues[2].trim()
+            if (first.startsWith("RX", ignoreCase = true) && !second.startsWith("RX", ignoreCase = true)) {
+                return "RX $second"
+            }
+            return second
+        }
+
+    Regex("""\b(RX\s+\d{3,4}(?:\s+(?:XTX|XT|GRE|LE|M))?)\b""", RegexOption.IGNORE_CASE)
+        .find(clean)
+        ?.let { m -> return m.groupValues[1].replace(Regex("""\s+"""), " ").uppercase() }
+
+    Regex("""\bArc\s+([A-Za-z]\d+)\b""", RegexOption.IGNORE_CASE)
+        .find(clean)
+        ?.let { m -> return "Arc ${m.groupValues[1].uppercase()}" }
+
+    return clean
+        .replace(Regex("""\(R\)|\(TM\)|\(rev\s+[^)]+\)""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""\b(Advanced Micro Devices,? Inc\.?|NVIDIA|GeForce|AMD|Intel|Radeon|Laptop GPU|Graphics)\b""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""\s+"""), " ")
+        .trim()
+        .ifBlank { "GPU" }
 }
 
 private fun getTempColor(tempC: Float, isPassive: Boolean): Color {

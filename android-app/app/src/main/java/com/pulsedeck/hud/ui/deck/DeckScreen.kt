@@ -41,6 +41,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -77,6 +78,7 @@ import com.pulsedeck.hud.ui.deck.tabs.ChronometerTab
 import com.pulsedeck.hud.ui.deck.tabs.DiscordDeckTab
 import com.pulsedeck.hud.ui.deck.tabs.MediaDeckTab
 import com.pulsedeck.hud.ui.deck.tabs.PcTelemetryTab
+import com.pulsedeck.hud.ui.deck.tabs.StreamsDeckTab
 import com.pulsedeck.hud.ui.theme.DefaultPulseAccent
 import com.pulsedeck.hud.ui.theme.TextActiveDim
 import com.pulsedeck.hud.ui.theme.TextActiveHigh
@@ -84,6 +86,7 @@ import com.pulsedeck.hud.ui.theme.TextPassiveDim
 import com.pulsedeck.hud.ui.theme.TextPassiveHigh
 import com.pulsedeck.hud.util.WakeOnLan
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -107,6 +110,10 @@ sealed interface DeckPage {
     data class PcDiscord(val hostId: String) : DeckPage {
         override val key: String = "pc_discord_$hostId"
     }
+
+    data class PcStreams(val hostId: String) : DeckPage {
+        override val key: String = "pc_streams_$hostId"
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -121,9 +128,11 @@ fun DeckScreen(
     showTopBarClock: Boolean = true,
     showTopBarDate: Boolean = true,
     showPassiveMediaPill: Boolean = true,
+    floaterScale: Float = 1.0f,
+    getStreamFrameFlow: (hostId: String) -> StateFlow<ByteArray?>? = { null },
     onOpenGateway: () -> Unit,
     onMediaCommand: (hostId: String, command: String, value: Any?) -> Unit,
-    onDiscordCommand: (hostId: String, command: String, soundId: String?, guildId: String?) -> Unit,
+    onDiscordCommand: (hostId: String, command: String, soundId: String?, guildId: String?, streamKey: String?) -> Unit,
     onTriggerWol: (hostId: String) -> Unit
 ) {
     val oledMode by oledEngine.mode.collectAsState()
@@ -137,8 +146,11 @@ fun DeckScreen(
         profile.id to (hostStates[profile.id]?.isConnected == true &&
             hostStates[profile.id]?.telemetry?.discord?.connected == true)
     }
+    val streamFlags = hostProfiles.map { profile ->
+        profile.id to hasActiveStreams(hostStates[profile.id])
+    }
 
-    val pages = remember(hostProfiles, mediaFlags, discordFlags) {
+    val pages = remember(hostProfiles, mediaFlags, discordFlags, streamFlags) {
         buildList {
             add(DeckPage.Clock)
             for (profile in hostProfiles) {
@@ -149,6 +161,9 @@ fun DeckScreen(
                 }
                 if (state?.isConnected == true && state.telemetry.discord.connected) {
                     add(DeckPage.PcDiscord(profile.id))
+                    if (hasActiveStreams(state)) {
+                        add(DeckPage.PcStreams(profile.id))
+                    }
                 }
             }
         }
@@ -173,10 +188,16 @@ fun DeckScreen(
             val hostId = when (val p = trackedPage) {
                 is DeckPage.PcMedia -> p.hostId
                 is DeckPage.PcDiscord -> p.hostId
+                is DeckPage.PcStreams -> p.hostId
                 else -> null
             }
             if (hostId != null) {
-                val fallbackIdx = pages.indexOf(DeckPage.PcTelemetryPage(hostId)).coerceAtLeast(0)
+                val fallbackPage = if (trackedPage is DeckPage.PcStreams && pages.contains(DeckPage.PcDiscord(hostId))) {
+                    DeckPage.PcDiscord(hostId)
+                } else {
+                    DeckPage.PcTelemetryPage(hostId)
+                }
+                val fallbackIdx = pages.indexOf(fallbackPage).coerceAtLeast(0)
                 pagerState.scrollToPage(fallbackIdx)
             }
         }
@@ -187,6 +208,7 @@ fun DeckScreen(
         is DeckPage.PcTelemetryPage -> currentPageObj.hostId
         is DeckPage.PcMedia -> currentPageObj.hostId
         is DeckPage.PcDiscord -> currentPageObj.hostId
+        is DeckPage.PcStreams -> currentPageObj.hostId
         DeckPage.Clock -> null
     }
 
@@ -260,8 +282,39 @@ fun DeckScreen(
             lastPlayingMediaPair = playingMediaHostPair
         }
     }
+
+    var watchingStream by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    fun stopActiveStream() {
+        val active = watchingStream ?: return
+        watchingStream = null
+        oledEngine.setPassiveModeLocked(false)
+        onDiscordCommand(active.first, "stop_watch_stream", null, null, active.second)
+    }
+
+    LaunchedEffect(currentPageObj, pages, hostStates) {
+        val active = watchingStream ?: return@LaunchedEffect
+        val (watchHostId, watchKey) = active
+        val hostState = hostStates[watchHostId]
+        val stillAvailable = hostState?.isConnected == true &&
+            hostState.telemetry.discord.activeStreams.any { it.streamKey == watchKey }
+        if (currentPageObj != DeckPage.PcStreams(watchHostId) || !stillAvailable) {
+            stopActiveStream()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            stopActiveStream()
+        }
+    }
+
+    val isWatchingFullscreen = watchingStream != null &&
+        currentPageObj == DeckPage.PcStreams(watchingStream!!.first)
+
     val showMediaPill = showPassiveMediaPill &&
         isPassive &&
+        !isWatchingFullscreen &&
         currentPageObj !is DeckPage.PcMedia &&
         playingMediaHostPair != null
 
@@ -299,16 +352,23 @@ fun DeckScreen(
         )
 
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .burnInDrift(oledEngine)
+            modifier = if (isWatchingFullscreen) {
+                Modifier.fillMaxSize()
+            } else {
+                Modifier
+                    .fillMaxSize()
+                    .burnInDrift(oledEngine)
+            }
         ) {
             HorizontalPager(
                 state = pagerState,
                 key = { idx -> pages.getOrNull(idx)?.key ?: "page_$idx" },
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(top = 24.dp, bottom = 8.dp)
+                    .then(
+                        if (isWatchingFullscreen) Modifier
+                        else Modifier.padding(top = 24.dp, bottom = 8.dp)
+                    )
             ) { pageIndex ->
                 when (val page = pages.getOrNull(pageIndex) ?: DeckPage.Clock) {
                     DeckPage.Clock -> ChronometerTab(
@@ -364,7 +424,32 @@ fun DeckScreen(
                                 if (!isPassive) {
                                     oledEngine.onUserInteraction()
                                 }
-                                onDiscordCommand(page.hostId, cmd, soundId, guildId)
+                                onDiscordCommand(page.hostId, cmd, soundId, guildId, null)
+                            }
+                        )
+                    }
+
+                    is DeckPage.PcStreams -> {
+                        val state = hostStates[page.hostId]
+                        val activeWatchKey = if (watchingStream?.first == page.hostId) {
+                            watchingStream?.second
+                        } else {
+                            null
+                        }
+                        StreamsDeckTab(
+                            streams = state?.telemetry?.discord?.activeStreams ?: emptyList(),
+                            watchingStreamKey = activeWatchKey,
+                            streamFrameFlow = getStreamFrameFlow(page.hostId),
+                            oledMode = oledMode,
+                            accentColor = accentColor,
+                            fontFamily = fontFamily,
+                            onStartWatching = { stream ->
+                                watchingStream = page.hostId to stream.streamKey
+                                oledEngine.setPassiveModeLocked(true)
+                                onDiscordCommand(page.hostId, "watch_stream", null, null, stream.streamKey)
+                            },
+                            onStopWatching = {
+                                stopActiveStream()
                             }
                         )
                     }
@@ -372,7 +457,7 @@ fun DeckScreen(
             }
 
             AnimatedVisibility(
-                visible = !isPassive,
+                visible = !isPassive && !isWatchingFullscreen,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier.align(Alignment.TopCenter)
@@ -403,7 +488,8 @@ fun DeckScreen(
                             val state = hostStates[profile.id]
                             val hasMedia = hasActiveMedia(state)
                             val hasDiscord = state?.isConnected == true && state.telemetry.discord.connected
-                            val showSubmenu = isExpanded && (hasMedia || hasDiscord)
+                            val hasStreams = hasActiveStreams(state)
+                            val showSubmenu = isExpanded && (hasMedia || hasDiscord || hasStreams)
 
                             Row(
                                 modifier = Modifier
@@ -445,6 +531,14 @@ fun DeckScreen(
                                                 onClick = { scrollToPage(DeckPage.PcDiscord(profile.id)) }
                                             )
                                         }
+                                        if (hasStreams) {
+                                            NavTabText(
+                                                label = "Streams",
+                                                selected = currentPageObj == DeckPage.PcStreams(profile.id),
+                                                fontFamily = fontFamily,
+                                                onClick = { scrollToPage(DeckPage.PcStreams(profile.id)) }
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -465,6 +559,7 @@ fun DeckScreen(
                                 timeText = miniTimeText,
                                 dateText = miniDateText,
                                 isPassive = false,
+                                scale = floaterScale,
                                 fontFamily = fontFamily
                             )
                         }
@@ -503,7 +598,7 @@ fun DeckScreen(
         }
 
         AnimatedVisibility(
-            visible = isPassive && showMiniClock,
+            visible = isPassive && showMiniClock && !isWatchingFullscreen,
             enter = fadeIn(tween(350)) + slideInVertically(tween(350)) { -it },
             exit = fadeOut(tween(250)) + slideOutVertically(tween(250)) { -it },
             modifier = Modifier
@@ -515,6 +610,7 @@ fun DeckScreen(
                 timeText = miniTimeText,
                 dateText = miniDateText,
                 isPassive = true,
+                scale = floaterScale,
                 fontFamily = fontFamily
             )
         }
@@ -534,12 +630,19 @@ fun DeckScreen(
                 PassiveMediaNowBar(
                     media = mediaState.telemetry.media,
                     albumArtBase64 = mediaState.albumArtBase64,
+                    scale = floaterScale,
                     fontFamily = fontFamily,
                     onClick = { scrollToPage(DeckPage.PcMedia(mediaHostId)) }
                 )
             }
         }
     }
+}
+
+private fun hasActiveStreams(state: HostRuntimeState?): Boolean {
+    if (state == null || !state.isConnected) return false
+    val discord = state.telemetry.discord
+    return discord.connected && discord.activeStreams.isNotEmpty()
 }
 
 private fun isHostActivelyPlaying(state: HostRuntimeState?): Boolean {
@@ -554,21 +657,23 @@ private fun TopBarClockStatus(
     timeText: String?,
     dateText: String?,
     isPassive: Boolean,
+    scale: Float,
     fontFamily: FontFamily
 ) {
     if (timeText == null && dateText == null) return
+    val clampedScale = scale.coerceIn(1.0f, 1.4f)
     val timeColor = if (isPassive) TextPassiveHigh else TextActiveHigh
     val dateColor = if (isPassive) TextPassiveDim else TextActiveDim
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp)
+        horizontalArrangement = Arrangement.spacedBy((5f * clampedScale).dp)
     ) {
         if (timeText != null) {
             Text(
                 text = timeText,
                 color = timeColor,
-                fontSize = 13.sp,
+                fontSize = (13f * clampedScale).sp,
                 fontWeight = FontWeight.Bold,
                 fontFamily = fontFamily
             )
@@ -577,7 +682,7 @@ private fun TopBarClockStatus(
             Text(
                 text = "·",
                 color = dateColor,
-                fontSize = 12.sp,
+                fontSize = (12f * clampedScale).sp,
                 fontFamily = fontFamily
             )
         }
@@ -585,7 +690,7 @@ private fun TopBarClockStatus(
             Text(
                 text = dateText,
                 color = dateColor,
-                fontSize = 12.sp,
+                fontSize = (12f * clampedScale).sp,
                 fontWeight = FontWeight.Medium,
                 fontFamily = fontFamily
             )
@@ -597,9 +702,11 @@ private fun TopBarClockStatus(
 private fun PassiveMediaNowBar(
     media: MediaData,
     albumArtBase64: String?,
+    scale: Float,
     fontFamily: FontFamily,
     onClick: () -> Unit
 ) {
+    val clampedScale = scale.coerceIn(1.0f, 1.4f)
     val albumArtBitmap = remember(albumArtBase64) {
         if (!albumArtBase64.isNullOrEmpty()) {
             try {
@@ -615,18 +722,23 @@ private fun PassiveMediaNowBar(
 
     Row(
         modifier = Modifier
-            .widthIn(max = 280.dp)
+            .widthIn(max = (280f * clampedScale).dp)
             .clip(RoundedCornerShape(50))
             .background(Color(0xFF0A0A0A))
             .border(1.dp, Color(0xFF1F1F1F), RoundedCornerShape(50))
             .clickable(onClick = onClick)
-            .padding(start = 6.dp, end = 14.dp, top = 5.dp, bottom = 5.dp),
+            .padding(
+                start = (6f * clampedScale).dp,
+                end = (14f * clampedScale).dp,
+                top = (5f * clampedScale).dp,
+                bottom = (5f * clampedScale).dp
+            ),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        horizontalArrangement = Arrangement.spacedBy((8f * clampedScale).dp)
     ) {
         Box(
             modifier = Modifier
-                .size(26.dp)
+                .size((26f * clampedScale).dp)
                 .clip(CircleShape)
                 .background(Color(0xFF141416)),
             contentAlignment = Alignment.Center
@@ -643,7 +755,7 @@ private fun PassiveMediaNowBar(
                     imageVector = Icons.Default.MusicNote,
                     contentDescription = null,
                     tint = TextPassiveDim,
-                    modifier = Modifier.size(14.dp)
+                    modifier = Modifier.size((14f * clampedScale).dp)
                 )
             }
         }
@@ -652,7 +764,7 @@ private fun PassiveMediaNowBar(
             Text(
                 text = media.title.ifBlank { media.source.ifBlank { "Playing" } },
                 color = TextPassiveHigh,
-                fontSize = 11.sp,
+                fontSize = (11f * clampedScale).sp,
                 fontWeight = FontWeight.SemiBold,
                 fontFamily = fontFamily,
                 maxLines = 1,
@@ -662,7 +774,7 @@ private fun PassiveMediaNowBar(
                 Text(
                     text = media.artist,
                     color = TextPassiveDim,
-                    fontSize = 9.5.sp,
+                    fontSize = (9.5f * clampedScale).sp,
                     fontFamily = fontFamily,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis

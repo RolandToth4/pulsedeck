@@ -19,6 +19,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -185,6 +186,7 @@ fun PulseDeckRoot(
     var showTopBarClock by remember { mutableStateOf(prefs.showTopBarClock) }
     var showTopBarDate by remember { mutableStateOf(prefs.showTopBarDate) }
     var showPassiveMediaPill by remember { mutableStateOf(prefs.showPassiveMediaPill) }
+    var floaterScale by remember { mutableFloatStateOf(prefs.floaterScale) }
 
     val fontFamily = remember(fontChoice) {
         when (fontChoice.lowercase()) {
@@ -265,6 +267,7 @@ fun PulseDeckRoot(
                                 showTopBarClock = prefs.showTopBarClock
                                 showTopBarDate = prefs.showTopBarDate
                                 showPassiveMediaPill = prefs.showPassiveMediaPill
+                                floaterScale = prefs.floaterScale
                                 oledEngine.activeCooldownSec = prefs.activeCooldownSec
                                 oledEngine.driftIntervalSec = prefs.oledDriftIntervalSec
                                 oledEngine.driftRadiusPx = prefs.oledDriftRadiusPx
@@ -284,18 +287,20 @@ fun PulseDeckRoot(
                             showTopBarClock = showTopBarClock,
                             showTopBarDate = showTopBarDate,
                             showPassiveMediaPill = showPassiveMediaPill,
+                            floaterScale = floaterScale,
+                            getStreamFrameFlow = { hostId -> hostManager.getStreamFrameFlow(hostId) },
                             onOpenGateway = { showGateway = true },
                             onMediaCommand = { hostId, cmd, valArg ->
                                 activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                                 oledEngine.onUserInteraction()
                                 hostManager.sendMediaCommand(hostId, cmd, valArg)
                             },
-                            onDiscordCommand = { hostId, cmd, soundId, guildId ->
+                            onDiscordCommand = { hostId, cmd, soundId, guildId, streamKey ->
                                 activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                                 if (oledEngine.mode.value != OledMode.PASSIVE) {
                                     oledEngine.onUserInteraction()
                                 }
-                                hostManager.sendDiscordCommand(hostId, cmd, soundId, guildId)
+                                hostManager.sendDiscordCommand(hostId, cmd, soundId, guildId, streamKey)
                             },
                             onTriggerWol = { hostId ->
                                 activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

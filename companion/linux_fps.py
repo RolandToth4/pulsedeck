@@ -7,9 +7,14 @@ with fallback to Gamescope stats pipe/file if present.
 
 import collections
 import glob
+import math
 import os
 import time
 from typing import Dict, Any, List, Optional
+
+
+def _is_valid_fps(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not math.isnan(val) and not math.isinf(val) and 1.0 < val <= 1000.0
 
 
 class LinuxFPSReader:
@@ -73,7 +78,7 @@ class LinuxFPSReader:
             except ValueError:
                 continue
 
-            if fps <= 1.0:
+            if not _is_valid_fps(fps):
                 continue
 
             proc = fields.get("process", "GAME").strip() or "GAME"
@@ -103,7 +108,8 @@ class LinuxFPSReader:
 
         fps = best_data["fps"]
         ft_ms = best_data["ft_ms"] if best_data["ft_ms"] > 0.0 else round(1000.0 / fps, 2)
-        fps_1pct = best_data["fps_1pct"] if best_data["fps_1pct"] > 0.5 else round(fps * 0.85, 1)
+        raw_1pct = best_data["fps_1pct"]
+        fps_1pct = raw_1pct if _is_valid_fps(raw_1pct) else round(fps * 0.85, 1)
 
         history_vals = best_data["history"]
         if history_vals:
@@ -167,19 +173,21 @@ class LinuxFPSReader:
                     except ValueError:
                         pass
 
-            if fps <= 1.0:
+            if not _is_valid_fps(fps):
                 return self._idle_payload()
 
             if ft_ms <= 0.0:
                 ft_ms = round(1000.0 / fps, 2)
 
             self.frametime_history.append(round(ft_ms, 2))
-            valid_ft = [s for s in self.frametime_history if s > 1.0]
+            valid_ft = [s for s in self.frametime_history if 1.0 <= s <= 1000.0]
             if len(valid_ft) >= 10:
                 sorted_ft = sorted(valid_ft)
                 p99_ft = sorted_ft[min(int(len(sorted_ft) * 0.99), len(sorted_ft) - 1)]
-                fps_1pct = round(1000.0 / p99_ft, 1) if p99_ft > 0 else round(fps * 0.85, 1)
+                fps_1pct = round(1000.0 / p99_ft, 1) if p99_ft >= 1.0 else round(fps * 0.85, 1)
             else:
+                fps_1pct = round(fps * 0.85, 1)
+            if not _is_valid_fps(fps_1pct):
                 fps_1pct = round(fps * 0.85, 1)
 
             return {

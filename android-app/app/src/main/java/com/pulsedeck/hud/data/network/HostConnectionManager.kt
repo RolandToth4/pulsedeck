@@ -128,13 +128,16 @@ class HostConnectionManager(
         clients[hostId]?.sendMediaCommand(command, value)
     }
 
+    fun getStreamFrameFlow(hostId: String): StateFlow<ByteArray?>? = clients[hostId]?.streamFrameBytes
+
     fun sendDiscordCommand(
         hostId: String,
         command: String,
         soundId: String? = null,
-        guildId: String? = null
+        guildId: String? = null,
+        streamKey: String? = null
     ) {
-        clients[hostId]?.sendDiscordCommand(command, soundId, guildId)
+        clients[hostId]?.sendDiscordCommand(command, soundId, guildId, streamKey)
     }
 
     fun triggerWakeOnLan(hostId: String) {

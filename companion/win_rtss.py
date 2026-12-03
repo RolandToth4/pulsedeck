@@ -7,6 +7,7 @@ Connects to RivaTuner Statistics Server (RTSS) for real-time 3D telemetry.
 import ctypes
 from ctypes import wintypes
 import collections
+import math
 import time
 import os
 import struct
@@ -50,6 +51,10 @@ EXCLUDED_PROCESSES = {
     "amdow.exe",
     "tailscale-ipn.exe",
 }
+
+
+def _is_valid_fps(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not math.isnan(val) and not math.isinf(val) and 1.0 < val <= 1000.0
 
 
 class RTSSReader:
@@ -121,14 +126,15 @@ class RTSSReader:
                         val, = struct.unpack('<f', raw[1300:1304])
                         mahm_1pct = val
 
-                if mahm_fps > 1.0:
+                if _is_valid_fps(mahm_fps):
                     ft_ms = round(1000.0 / mahm_fps, 2)
                     self.frametime_history.append(ft_ms)
+                    valid_1pct = round(mahm_1pct, 1) if _is_valid_fps(mahm_1pct) else round(mahm_fps * 0.85, 1)
                     return {
                         "active": True,
                         "process": "3D GAME",
                         "fps": round(mahm_fps, 1),
-                        "fps_1percent_low": round(mahm_1pct, 1) if mahm_1pct > 0 else round(mahm_fps * 0.85, 1),
+                        "fps_1percent_low": valid_1pct,
                         "frametime_ms": ft_ms,
                         "frametime_history": list(self.frametime_history),
                     }
@@ -245,15 +251,29 @@ class RTSSReader:
             frames = ctypes.c_uint32.from_address(addr + 276).value
             frame_time_us = ctypes.c_uint32.from_address(addr + 280).value
 
-            if frame_time_us > 0:
+            if 1000 <= frame_time_us < 2_000_000 and frame_time_us != 0xFFFFFFFF:
                 fps = 1000000.0 / frame_time_us
                 frametime_ms = round(frame_time_us / 1000.0, 2)
             elif time1 > time0 and frames > 0:
                 fps = (1000.0 * frames) / (time1 - time0)
-                frametime_ms = round(1000.0 / fps, 2) if fps > 0 else 0.0
+                frametime_ms = round(1000.0 / fps, 2) if _is_valid_fps(fps) else 0.0
             else:
                 fps = 0.0
                 frametime_ms = 0.0
+
+            if not _is_valid_fps(fps):
+                mahm_result = self._read_mahm_fallback()
+                if mahm_result:
+                    return mahm_result
+                self.frametime_history.append(0.0)
+                return {
+                    "active": False,
+                    "process": "Desktop",
+                    "fps": 0.0,
+                    "fps_1percent_low": 0.0,
+                    "frametime_ms": 0.0,
+                    "frametime_history": list(self.frametime_history),
+                }
 
             buf_pos = ctypes.c_uint32.from_address(addr + 5020).value
             buf = (ctypes.c_uint32 * 1024).from_address(addr + 924)
@@ -261,7 +281,7 @@ class RTSSReader:
             for k in reversed(range(min(self.history_size, 1024))):
                 idx = (buf_pos - 1 - k) % 1024
                 val_us = buf[idx]
-                if val_us > 0:
+                if 1000 <= val_us < 2_000_000:
                     recent_samples.append(round(val_us / 1000.0, 2))
 
             if recent_samples:
@@ -270,20 +290,23 @@ class RTSSReader:
                 self.frametime_history.append(frametime_ms)
 
             low1_raw = ctypes.c_uint32.from_address(addr + 9176).value
-            if low1_raw > 0:
+            if 0 < low1_raw < 10000:
                 fps_1pct = round(low1_raw / 10.0, 1)
             else:
-                valid_ft = [s for s in self.frametime_history if s > 1.0]
+                valid_ft = [s for s in self.frametime_history if 1.0 <= s <= 1000.0]
                 if len(valid_ft) >= 10:
                     sorted_ft = sorted(valid_ft)
                     p99_idx = int(len(sorted_ft) * 0.99)
                     p99_ft = sorted_ft[min(p99_idx, len(sorted_ft) - 1)]
-                    fps_1pct = round(1000.0 / p99_ft, 1) if p99_ft > 0 else 0.0
+                    fps_1pct = round(1000.0 / p99_ft, 1) if p99_ft >= 1.0 else round(fps * 0.85, 1)
                 else:
-                    fps_1pct = round(fps * 0.85, 1) if fps > 0 else 0.0
+                    fps_1pct = round(fps * 0.85, 1)
+
+            if not _is_valid_fps(fps_1pct):
+                fps_1pct = round(fps * 0.85, 1)
 
             clean_name = os.path.splitext(best_proc_name)[0].upper()
-            is_active = fps > 1.0
+            is_active = _is_valid_fps(fps)
 
             return {
                 "active": is_active,

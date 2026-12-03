@@ -157,6 +157,27 @@ class LinuxHardwareMonitor:
 
         return round(temp_c, 1), round(power_w, 1)
 
+    def _read_ram_temp(self) -> float:
+        max_temp = 0.0
+        gpu_drivers = ("amdgpu", "nouveau", "i915", "xe", "nvidia")
+        for hwmon in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+            name = (_read_text(os.path.join(hwmon, "name")) or "").lower()
+            if name in gpu_drivers:
+                continue
+
+            is_ram_chip = name in ("spd5118", "jc42", "ee1004")
+            for t_path in sorted(glob.glob(os.path.join(hwmon, "temp*_input"))):
+                lbl_path = t_path.replace("_input", "_label")
+                lbl = (_read_text(lbl_path) or "").lower()
+                if not is_ram_chip and not any(k in lbl for k in ("dimm", "dram")):
+                    continue
+                raw = _read_float(t_path)
+                if raw is not None:
+                    c = raw / 1000.0
+                    if 0.0 < c < 120.0 and c > max_temp:
+                        max_temp = c
+        return round(max_temp, 1)
+
     def _read_amd_gpu_metrics(self) -> Dict[str, Any]:
         card_dir = self.amd_card_dir
         hwmon = self.amd_hwmon_dir
@@ -319,6 +340,7 @@ class LinuxHardwareMonitor:
             "ram_used_gb": round((vmem.total - vmem.available) / (1024 ** 3), 1),
             "ram_total_gb": round(vmem.total / (1024 ** 3), 1),
             "ram_percent": round(vmem.percent, 1),
+            "ram_temp": self._read_ram_temp(),
             "pagefile_used_gb": round(swap.used / (1024 ** 3), 2),
             "pagefile_total_gb": round(swap.total / (1024 ** 3), 2),
             "pagefile_percent": round(swap.percent, 1),
